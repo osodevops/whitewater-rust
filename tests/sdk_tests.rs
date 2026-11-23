@@ -1635,7 +1635,9 @@ fn batching() -> Batching {
 }
 
 #[tokio::test]
-async fn pump_returns_authoritative_errors_without_retry() {
+async fn pump_reopens_and_resubmits_on_stale_epoch() {
+    // A fenced epoch reopens and resubmits the identical request_ids —
+    // bounded by the same retry budget as transient failures.
     let transport = Arc::new(PumpTransport {
         calls: Mutex::new(0),
         responder: || {
@@ -1658,6 +1660,40 @@ async fn pump_returns_authoritative_errors_without_retry() {
         .await
         .unwrap_err();
     assert_eq!(error, SdkError::StaleEpoch);
+    assert_eq!(
+        *transport.calls.lock().unwrap(),
+        5,
+        "reopen resubmits bounded-ly, never infinitely"
+    );
+    pumped.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn pump_returns_authoritative_errors_without_retry() {
+    // A definitive refusal — neither stale epoch nor a transient class —
+    // surfaces to every waiter without resubmission.
+    let transport = Arc::new(PumpTransport {
+        calls: Mutex::new(0),
+        responder: || {
+            Ok(TransportReply {
+                status: 400,
+                body: json!({"error": "bad record", "code": "refused"}),
+            })
+        },
+    });
+    let client = Client::new(
+        transport.clone(),
+        vec!["http://node1".to_owned()],
+        "test-key",
+    )
+    .unwrap();
+    let writer = open_writer(&client, "orders.wr").await;
+    let pumped = writer.batched(batching());
+    let error = pumped
+        .append(Uuid::new_v4(), b"k", b"v", 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Refused(_)));
     assert_eq!(*transport.calls.lock().unwrap(), 1);
     pumped.flush().await.unwrap();
 }

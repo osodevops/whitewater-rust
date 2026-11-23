@@ -235,15 +235,16 @@ pub struct PumpedWriter {
     /// where the cap is fixed.
     auto: Option<Arc<std::sync::Mutex<crate::autotune::AutoTuner>>>,
     fixed_cap: usize,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Op {
-    request_id: Uuid,
-    key: Vec<u8>,
-    payload: Vec<u8>,
-    event_time_ns: i64,
+    item: AppendItem,
     done: tokio::sync::oneshot::Sender<Result<AppendOutcome, SdkError>>,
     enqueued: std::time::Instant,
+    /// Set on the close barrier: resolved once the pump has drained
+    /// the queue behind it and every in-flight batch has settled.
+    drain_ack: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 enum Tuner {
@@ -290,7 +291,12 @@ impl Tuner {
     }
 }
 
-fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, tuner: Tuner) {
+fn spawn_pump(
+    writer: Writer,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>,
+    tuner: Tuner,
+    pending: Arc<AtomicUsize>,
+) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     // Keys already committed to a spawned batch: no second batch may
     // carry the same Key while one is in flight (per-Key order). The
@@ -301,13 +307,18 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
     >::new()));
     let completed = Arc::new(tokio::sync::Notify::new());
     let tuner = Arc::new(tuner);
+    let pump_pending = pending;
     tokio::spawn(async move {
         let mut queue: std::collections::VecDeque<Op> = std::collections::VecDeque::new();
         let mut closed = false;
+        let mut drain_ack: Option<tokio::sync::oneshot::Sender<()>> = None;
         while !(closed && queue.is_empty()) {
             while let Ok(op) = rx.try_recv() {
-                if op.request_id.is_nil() {
+                if op.item.request_id.is_nil() {
                     closed = true;
+                    if op.drain_ack.is_some() {
+                        drain_ack = op.drain_ack;
+                    }
                 } else {
                     queue.push_back(op);
                 }
@@ -336,14 +347,14 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
                         let mut kept = std::collections::VecDeque::with_capacity(queue.len());
                         for op in std::mem::take(&mut queue) {
                             if batch_ops.len() < cap
-                                && !skipped.contains(&op.key)
-                                && (newly_claimed.contains(&op.key)
-                                    || !flying.contains_key(&op.key))
+                                && !skipped.contains(&op.item.key)
+                                && (newly_claimed.contains(&op.item.key)
+                                    || !flying.contains_key(&op.item.key))
                             {
-                                newly_claimed.insert(op.key.clone());
+                                newly_claimed.insert(op.item.key.clone());
                                 batch_ops.push(op);
                             } else {
-                                skipped.insert(op.key.clone());
+                                skipped.insert(op.item.key.clone());
                                 kept.push_back(op);
                             }
                         }
@@ -351,13 +362,19 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
                             *flying.entry(key).or_insert(0) += 1;
                         }
                         queue = kept;
+                        pump_pending.fetch_sub(batch_ops.len(), Ordering::Relaxed);
                     }
                     if batch_ops.is_empty() {
                         // Everything queued is key-blocked: wait for a
                         // completion or new work instead of spinning.
                         tokio::select! {
                             op = rx.recv() => match op {
-                                Some(op) if op.request_id.is_nil() => closed = true,
+                                Some(op) if op.item.request_id.is_nil() => {
+                                    closed = true;
+                                    if op.drain_ack.is_some() {
+                                        drain_ack = op.drain_ack;
+                                    }
+                                }
                                 Some(op) => queue.push_back(op),
                                 None => closed = true,
                             },
@@ -369,7 +386,7 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
                     let mut senders = Vec::with_capacity(batch_ops.len());
                     for op in batch_ops {
                         senders.push(op.done);
-                        batch.push((op.request_id, op.key, op.payload, op.event_time_ns));
+                        batch.push(op.item);
                     }
                     in_flight.fetch_add(1, Ordering::Relaxed);
                     let writer = writer.clone();
@@ -381,30 +398,51 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
                         let mut seen = std::collections::HashSet::new();
                         batch
                             .iter()
-                            .filter(|&(_, key, _, _)| seen.insert(key.clone()))
-                            .map(|(_, key, _, _)| key.clone())
+                            .filter(|item| seen.insert(item.key.clone()))
+                            .map(|item| item.key.clone())
                             .collect()
                     };
                     tokio::spawn(async move {
                         let started = std::time::Instant::now();
+                        let mut writer = writer;
                         // Identical retries share request_ids — the same
-                        // dedup contract single appends rely on.
-                        let mut outcome = writer.append_batch(&batch).await;
+                        // dedup contract single appends rely on. A stale
+                        // epoch reopens and resubmits the identical
+                        // identities; uncertain/transient outcomes earn
+                        // bounded identical-request_id retries; every
+                        // other refusal surfaces to all waiters at once.
+                        let mut outcome = writer.append_items(&batch).await;
                         for _ in 0..4 {
-                            // Only uncertain/transient outcomes earn the
-                            // identical-request_id retry; authoritative
-                            // refusals (stale epoch, too large, protocol)
-                            // surface to every waiter immediately.
-                            if !matches!(
-                                outcome,
-                                Err(SdkError::Transport(_)
+                            match &outcome {
+                                Err(SdkError::StaleEpoch) => match writer.reopen().await {
+                                    Ok(()) => {
+                                        outcome = writer.append_items(&batch).await;
+                                    }
+                                    Err(error) => {
+                                        outcome = Err(error);
+                                        tokio::time::sleep(Duration::from_millis(200)).await;
+                                    }
+                                },
+                                Err(
+                                    SdkError::Transport(_)
                                     | SdkError::Unavailable(_)
-                                    | SdkError::Ambiguous(_))
-                            ) {
-                                break;
+                                    | SdkError::Ambiguous(_),
+                                ) => {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    outcome = writer.append_items(&batch).await;
+                                }
+                                _ => break,
                             }
-                            tokio::time::sleep(Duration::from_millis(200)).await;
-                            outcome = writer.append_batch(&batch).await;
+                        }
+                        // A batch reply must cover every submitted
+                        // record — a short response would silently
+                        // drop the uncovered tail.
+                        if let Ok(outcomes) = &outcome {
+                            if outcomes.len() != batch.len() {
+                                outcome = Err(SdkError::Protocol(
+                                    "batch result did not cover every record".to_owned(),
+                                ));
+                            }
                         }
                         let rtt = started.elapsed();
                         in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -447,7 +485,12 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
                     let wait = wait.min(Duration::from_millis(500));
                     tokio::select! {
                         op = rx.recv() => match op {
-                            Some(op) if op.request_id.is_nil() => closed = true,
+                            Some(op) if op.item.request_id.is_nil() => {
+                                closed = true;
+                                if op.drain_ack.is_some() {
+                                    drain_ack = op.drain_ack;
+                                }
+                            }
                             Some(op) => queue.push_back(op),
                             None => closed = true,
                         },
@@ -459,6 +502,9 @@ fn spawn_pump(writer: Writer, mut rx: tokio::sync::mpsc::UnboundedReceiver<Op>, 
         }
         while in_flight.load(Ordering::Relaxed) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if let Some(ack) = drain_ack {
+            let _ = ack.send(());
         }
     });
 }
@@ -499,19 +545,36 @@ impl PumpedWriter {
         payload: &[u8],
         event_time_ns: i64,
     ) -> Result<AppendOutcome, SdkError> {
+        self.append_item(AppendItem {
+            request_id,
+            key: key.to_vec(),
+            payload: payload.to_vec(),
+            event_time_ns,
+            metadata: BTreeMap::new(),
+        })
+        .await
+    }
+
+    /// Queue one [`AppendItem`] — the same coalesced contract as
+    /// [`PumpedWriter::append`], plus per-record Metadata.
+    pub async fn append_item(&self, item: AppendItem) -> Result<AppendOutcome, SdkError> {
         let (done, wait) = tokio::sync::oneshot::channel();
+        self.pending.fetch_add(1, Ordering::Relaxed);
         self.tx
             .send(Op {
-                request_id,
-                key: key.to_vec(),
-                payload: payload.to_vec(),
-                event_time_ns,
+                item,
                 done,
                 enqueued: std::time::Instant::now(),
+                drain_ack: None,
             })
             .map_err(|_| SdkError::Transport("batch pump stopped".to_owned()))?;
         wait.await
             .map_err(|_| SdkError::Transport("batch pump dropped ack".to_owned()))?
+    }
+
+    /// Queued-not-yet-delivered writes — diagnostics only.
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
     }
 
     /// Current batch cap — adaptive under `autotuned`, fixed under
@@ -536,17 +599,25 @@ impl PumpedWriter {
     /// dropping when outstanding acks matter.
     pub async fn flush(&self) -> Result<(), SdkError> {
         // A nil request_id is the close barrier: the pump drains the
-        // queue behind it, then exits once in-flight resolves.
+        // queue behind it, then exits once in-flight resolves and
+        // signals the drain ack.
+        let (drained, wait) = tokio::sync::oneshot::channel();
         self.tx
             .send(Op {
-                request_id: Uuid::nil(),
-                key: Vec::new(),
-                payload: Vec::new(),
-                event_time_ns: 0,
+                item: AppendItem {
+                    request_id: Uuid::nil(),
+                    key: Vec::new(),
+                    payload: Vec::new(),
+                    event_time_ns: 0,
+                    metadata: BTreeMap::new(),
+                },
                 done: tokio::sync::oneshot::channel().0,
                 enqueued: std::time::Instant::now(),
+                drain_ack: Some(drained),
             })
-            .map_err(|_| SdkError::Transport("batch pump stopped".to_owned()))
+            .map_err(|_| SdkError::Transport("batch pump stopped".to_owned()))?;
+        wait.await
+            .map_err(|_| SdkError::Transport("batch pump dropped drain ack".to_owned()))
     }
 }
 
@@ -557,15 +628,18 @@ impl Writer {
     /// rounds.
     pub fn batched(&self, batching: Batching) -> PumpedWriter {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pending = Arc::new(AtomicUsize::new(0));
         spawn_pump(
             self.clone(),
             rx,
             Tuner::Fixed(crate::autotune::BatchTuner::new(batching)),
+            pending.clone(),
         );
         PumpedWriter {
             tx,
             auto: None,
             fixed_cap: batching.max_batch,
+            pending,
         }
     }
 
@@ -579,11 +653,13 @@ impl Writer {
     pub fn autotuned(&self, tune: AutoTune) -> PumpedWriter {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let auto = Arc::new(std::sync::Mutex::new(crate::autotune::AutoTuner::new(tune)));
-        spawn_pump(self.clone(), rx, Tuner::Auto(auto.clone()));
+        let pending = Arc::new(AtomicUsize::new(0));
+        spawn_pump(self.clone(), rx, Tuner::Auto(auto.clone()), pending.clone());
         PumpedWriter {
             tx,
             auto: Some(auto),
             fixed_cap: 0,
+            pending,
         }
     }
 }

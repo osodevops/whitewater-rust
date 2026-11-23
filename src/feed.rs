@@ -33,7 +33,10 @@ use crate::codec::Codec;
 use crate::error::SdkError;
 use crate::model::{now_nanos, AppendOutcome, Record, TemporaryFetch, TemporaryPage};
 use crate::reader::Reader;
-use crate::writer::Writer;
+use crate::writer::{AppendItem, Batching, PumpedWriter, Writer};
+use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// One delivered record with key and payload decoded through the bound
 /// codecs. `key` is `None` for keyless records; cursors stay opaque.
@@ -143,6 +146,11 @@ pub struct FeedWriter<K, V> {
     session: Writer,
     key_codec: Codec<K>,
     value_codec: Codec<V>,
+    /// Lazily-started coalescing pump behind `write`/`write_event` —
+    /// built on first use so a manual-`append` writer stays task-free.
+    pumped: OnceLock<PumpedWriter>,
+    batching: Batching,
+    closed: AtomicBool,
 }
 
 impl<K, V> FeedWriter<K, V> {
@@ -214,6 +222,84 @@ impl<K, V> FeedWriter<K, V> {
             payload,
             event.event_time_ns.unwrap_or_else(now_nanos),
         ))
+    }
+
+    // ---- always-async coalesced writes ----------------------------------
+
+    /// Coalescing window before the first `write` — mirrors the Java
+    /// `.linger(Duration)` builder knob (default 5ms).
+    pub fn with_linger(&self, linger: Duration) -> Self {
+        let mut configured = self.configured();
+        configured.batching.linger = linger;
+        configured
+    }
+
+    /// Cap one coalesced commit (default 256).
+    pub fn with_max_batch_records(&self, max_batch: usize) -> Self {
+        let mut configured = self.configured();
+        configured.batching.max_batch = max_batch;
+        configured
+    }
+
+    fn configured(&self) -> Self {
+        FeedWriter {
+            session: self.session.clone(),
+            key_codec: self.key_codec.clone(),
+            value_codec: self.value_codec.clone(),
+            pumped: OnceLock::new(),
+            batching: self.batching,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// The always-async write path: queues the record and resolves
+    /// once the coalesced batch majority-commits — the
+    /// `AppendOutcome` ack. `append`/`append_event`/`append_batch`
+    /// remain the manual forms.
+    pub async fn write(&self, key: K, value: V) -> Result<AppendOutcome, SdkError> {
+        self.write_event(FeedEvent::new(key, value)).await
+    }
+
+    /// Queue one typed event for the coalescing pump — pin
+    /// `request_id` for caller-driven retries (identical retries
+    /// dedupe server-side).
+    pub async fn write_event(&self, event: FeedEvent<K, V>) -> Result<AppendOutcome, SdkError> {
+        let (request_id, key, payload, event_time_ns) = self.wire(&event)?;
+        // The stable request identity is pinned at enqueue, so
+        // resubmits after a StaleEpoch reopen carry the same id.
+        let item = AppendItem {
+            request_id,
+            key,
+            payload,
+            event_time_ns,
+            metadata: event.metadata.clone(),
+        };
+        let pumped = self.ensure_pumped();
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SdkError::Refused("whitewater: writer closed".to_owned()));
+        }
+        pumped.append_item(item).await
+    }
+
+    /// Queued-not-yet-delivered writes — diagnostics only; `None` when
+    /// the pump has not started yet.
+    pub fn pending(&self) -> Option<usize> {
+        self.pumped.get().map(PumpedWriter::pending)
+    }
+
+    /// Flush queued writes, deliver them, then stop the pump — writes
+    /// queued before close still complete; later writes fail.
+    pub async fn close(&self) -> Result<(), SdkError> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.pumped.get() {
+            Some(pumped) => pumped.flush().await,
+            None => Ok(()),
+        }
+    }
+
+    fn ensure_pumped(&self) -> &PumpedWriter {
+        self.pumped
+            .get_or_init(|| self.session.batched(self.batching))
     }
 }
 
@@ -385,6 +471,9 @@ impl<K, V> Feed<K, V> {
             session,
             key_codec: self.key_codec.clone(),
             value_codec: self.value_codec.clone(),
+            pumped: OnceLock::new(),
+            batching: Batching::default(),
+            closed: AtomicBool::new(false),
         })
     }
 

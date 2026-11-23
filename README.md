@@ -248,34 +248,50 @@ enrichment service — primary/named-key store lookups, DLQ, counters.
 ### Writing
 
 ```rust
-// Declares shop.checkout and resolves each append after majority
-// commit (at least 2 of 3 Nodes):
+// Declares shop.checkout — write() is the always-async default: it
+// queues the record and resolves once the coalesced batch
+// majority-commits (at least 2 of 3 Nodes):
 let writer = shop
     .create_writer(&orders)?
     .writer_id("checkout")                     // durable producer identity — required
     .open()
     .await?;
 let appended = writer
-    .append(&"order-42".to_owned(), &Order { id: "o-42".into(), total: 99 })
+    .write("order-42".to_owned(), Order { id: "o-42".into(), total: 99 })
     .await?;
 // appended: message_id, cursor, deduplicated, durability — the ack payload
 
 // Idempotent events: pin request_id for caller-driven retries —
 // the same identity replays its committed result instead of writing twice.
-writer.append_event(&FeedEvent::new("order-42", &order)
-    .with_request_id("a-stable-request-uuid")
-    .with_event_time_ns(event_time_ns)
-    .with_metadata(metadata)).await?;
+writer.write_event(FeedEvent::new("order-42", order)
+    .with_request_id(uuid::Uuid::parse_str("a-stable-request-uuid")?)
+    .with_event_time_ns(event_time_ns)).await?;
+```
 
-// One commit for a group of records:
+A per-writer Tokio pump coalesces queued writes into `append-batch`
+commits — `writer.with_linger(d)` (default 5&nbsp;ms) and
+`writer.with_max_batch_records(n)` (default 256) tune the batching,
+`writer.pending()` reports queued-not-yet-delivered writes, and
+`writer.close().await` flushes everything queued before returning.
+Each record keeps its stable request id through retries, so a
+timed-out resubmit deduplicates server-side. `append`/`append_event`/
+`append_batch` remain as the manual forms, and the lower-level
+`Writer::batched(Batching)`/`autotuned(AutoTune)` pump is available
+for explicit in-flight control:
+
+```rust
+// One commit per call, resolves directly with the ack:
+let appended = writer.append(&"order-42".to_owned(), &order).await?;
+
+// One explicit commit for a group of records:
 writer.append_batch(&[e1, e2]).await?;
 ```
 
-Every append carries an idempotent `request_id` — retrying a timed-out
-append with the same identity deduplicates; reusing it with different
-contents is refused. Writers are epoch-fenced sessions: a second writer
-claiming `checkout` fences the first (`StaleEpoch` → `reopen()`), so an
-ambiguous timeout can never double-commit under retry.
+Writers are epoch-fenced sessions: a second writer claiming `checkout`
+fences the first, and the pump reopens automatically — resubmitted
+records still carry their original request id, so an ambiguous
+timeout can never double-commit. (`StaleEpoch` on the manual path →
+`reopen()`.)
 `use_compression` opts into LZ4; record `event_time_ns`/
 `ingest_time_ns` are `i64` nanoseconds serialized as decimal strings on
 the wire.
@@ -492,7 +508,9 @@ contract.
 | `records` `fetch` `load(start, sink)` | limit, cursor, `ReaderStart` | Committed history reads |
 | `writer` `reader` `consumer` `subscribe` | name, options | Bound sessions + loops |
 | **Writing** | | |
-| `FeedWriter::append` `append_event` `append_batch` | key, value, `FeedEvent` | Write resolving on majority commit — `AppendOutcome` |
+| `FeedWriter::write` `write_event` | key, value, `FeedEvent` | Always-async write — resolves `AppendOutcome` on majority commit; pump coalesces into batches (`with_linger`, `with_max_batch_records`, `pending`, `close`) |
+| `FeedWriter::append` `append_event` `append_batch` | key, value, `FeedEvent` | Manual write resolving on majority commit — `AppendOutcome` |
+| `Writer::batched` `Writer::autotuned` | `Batching`/`AutoTune` | Raw pump — explicit linger/cap/in-flight control |
 | `reopen` `session_epoch` `use_compression` | — | Session + lifecycle |
 | **Reading** | | |
 | `FeedReader::fetch` `ack` `close` `session_epoch` `acknowledged_cursor` | page bound, cursor | Manual durable-Reader loop |
