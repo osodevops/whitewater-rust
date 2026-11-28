@@ -39,6 +39,7 @@ pub struct Client {
     api_key: String,
     pub(crate) use_compression: bool,
     cursor: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) schema_state: Arc<crate::schema_registry::SchemaRegistryState>,
 }
 
 impl Client {
@@ -61,6 +62,7 @@ impl Client {
             api_key: api_key.into(),
             use_compression: false,
             cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            schema_state: crate::schema_registry::SchemaRegistryState::new(),
         })
     }
 
@@ -86,6 +88,7 @@ impl Client {
             api_key: api_key.into(),
             use_compression: self.use_compression,
             cursor: self.cursor.clone(),
+            schema_state: self.schema_state.clone(),
         }
     }
 
@@ -915,6 +918,12 @@ impl Client {
         spec: StateStoreSpec,
         source: Option<&str>,
     ) -> Result<StateStore, SdkError> {
+        if crate::schema_registry::is_reserved_schema_store_name(spec.name()) {
+            return Err(SdkError::Refused(format!(
+                "{} is an internal schema registry store and cannot be registered directly",
+                crate::schema_registry::SCHEMA_STORE_NAME
+            )));
+        }
         if source.is_none() && spec.named_keys().iter().any(|key| key.extractor.is_some()) {
             return Err(SdkError::Refused(
                 "named-key extractors apply to feed-sourced StateStores; \

@@ -43,6 +43,15 @@ impl Transport for StubTransport {
         body: Option<&Value>,
         _api_key: &str,
     ) -> Result<TransportReply, SdkError> {
+        if path == "/v1/state-stores/lookup"
+            && body.and_then(|b| b.get("store")).and_then(Value::as_str)
+                == Some("whitewater.schema.registry")
+        {
+            return Ok(TransportReply {
+                status: 200,
+                body: json!({ "found": false }),
+            });
+        }
         self.requests.lock().unwrap().push((
             method.to_owned(),
             path.to_owned(),

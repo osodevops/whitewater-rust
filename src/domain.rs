@@ -516,7 +516,14 @@ impl Domain {
     /// Domain — `accounts.state_store("employees")` binds
     /// `accounts.employees`.
     pub fn state_store(&self, relative: &str) -> Result<crate::store::StateStore, SdkError> {
-        Ok(self.client.state_store(&self.resolve(relative)?))
+        let resolved = self.resolve(relative)?;
+        if crate::schema_registry::is_reserved_schema_store_name(&resolved) {
+            return Err(SdkError::Refused(format!(
+                "{} is an internal schema registry store; use update_schema / get_schema",
+                crate::schema_registry::SCHEMA_STORE_NAME
+            )));
+        }
+        Ok(self.client.state_store(&resolved))
     }
 
     /// [`Domain::state_store`] bound to raw byte keys/values.

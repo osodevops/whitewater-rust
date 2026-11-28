@@ -41,6 +41,8 @@ pub enum SdkError {
     Protocol(String),
     /// A bound [`crate::Codec`] failed to encode or decode a value.
     Codec(String),
+    /// Client-side schema definition, compatibility, or payload validation failed.
+    SchemaValidation(Vec<String>),
 }
 
 impl SdkError {
@@ -81,6 +83,9 @@ impl std::fmt::Display for SdkError {
             SdkError::Transport(detail) => write!(f, "transport: {detail}"),
             SdkError::Protocol(detail) => write!(f, "protocol violation: {detail}"),
             SdkError::Codec(detail) => write!(f, "codec: {detail}"),
+            SdkError::SchemaValidation(violations) => {
+                write!(f, "schema validation failed: {}", violations.join("; "))
+            }
         }
     }
 }

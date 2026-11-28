@@ -56,6 +56,11 @@ impl Writer {
         event_time_ns: i64,
         metadata: BTreeMap<String, Vec<u8>>,
     ) -> Result<AppendOutcome, SdkError> {
+        if let Some(feed) = self.client.schema_state.feed_for_writer(&self.name) {
+            self.client
+                .validate_resource_write(&feed, key, payload)
+                .await?;
+        }
         let body = self
             .client
             .session_call(
@@ -527,6 +532,7 @@ fn clone_error(error: &SdkError) -> SdkError {
         SdkError::Transport(detail) => SdkError::Transport(detail.clone()),
         SdkError::Protocol(detail) => SdkError::Protocol(detail.clone()),
         SdkError::Codec(detail) => SdkError::Codec(detail.clone()),
+        SdkError::SchemaValidation(v) => SdkError::SchemaValidation(v.clone()),
         SdkError::IncompatibleServer { expected, reported } => SdkError::IncompatibleServer {
             expected: *expected,
             reported: reported.clone(),

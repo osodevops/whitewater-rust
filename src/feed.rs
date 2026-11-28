@@ -265,6 +265,17 @@ impl<K, V> FeedWriter<K, V> {
     /// dedupe server-side).
     pub async fn write_event(&self, event: FeedEvent<K, V>) -> Result<AppendOutcome, SdkError> {
         let (request_id, key, payload, event_time_ns) = self.wire(&event)?;
+        if let Some(feed) = self
+            .session
+            .client
+            .schema_state
+            .feed_for_writer(&self.session.name)
+        {
+            self.session
+                .client
+                .validate_resource_write(&feed, &key, &payload)
+                .await?;
+        }
         // The stable request identity is pinned at enqueue, so
         // resubmits after a StaleEpoch reopen carry the same id.
         let item = AppendItem {
@@ -460,6 +471,9 @@ impl<K, V> Feed<K, V> {
     /// `shop.orders` declares `shop.ingest`.
     pub async fn writer(&self, writer_name: &str) -> Result<FeedWriter<K, V>, SdkError> {
         let writer_name = self.scope(writer_name)?;
+        self.client
+            .schema_state
+            .register_writer_feed(&writer_name, &self.name);
         self.client
             .create_resource_tolerating_exists(&format!(
                 "CREATE WRITER {writer_name} TO {}",

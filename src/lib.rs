@@ -55,6 +55,7 @@ mod model;
 mod operations;
 mod pipe;
 mod reader;
+mod schema_registry;
 mod store;
 mod transport;
 mod typed;
@@ -82,6 +83,11 @@ pub use operations::{
 };
 pub use pipe::{Pipe, PipeInfo};
 pub use reader::{AutoReader, Reader};
+pub use schema_registry::{
+    compose_registry_key, is_reserved_schema_store_name, SchemaCompatibility,
+    SchemaCompatibilityResult, SchemaEntry, SchemaTarget, SchemaType, SchemaVersion,
+    SCHEMA_STORE_DOMAIN, SCHEMA_STORE_NAME,
+};
 pub use store::{
     GetByPage, IteratePage, LookupOutcome, MutationOutcome, MutationScope, NamedKey, ReadFreshness,
     ReadOpts, StateStore, StateStoreSpec, StoreKeyMap, StoreKeySet, StoreRow, SyncOutcome,

@@ -499,6 +499,9 @@ impl StateStore {
         payload: &[u8],
         named: &[(String, Vec<TypedValue>)],
     ) -> Result<MutationOutcome, SdkError> {
+        self.client
+            .validate_resource_write(&self.name, key, payload)
+            .await?;
         let named_wire: Vec<Value> = named
             .iter()
             .map(|(name, values)| {
