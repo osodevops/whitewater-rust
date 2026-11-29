@@ -60,6 +60,7 @@ struct WriteWork {
     autotuned: Option<whitewater::AutoTune>,
     batched: Option<whitewater::Batching>,
     binary_appends: bool,
+    schema_feed: Option<String>,
     share: u64,
     batch: u64,
     payload: Vec<u8>,
@@ -120,6 +121,7 @@ async fn write_worker(
         autotuned,
         batched,
         binary_appends,
+        schema_feed,
         share,
         batch,
         payload,
@@ -142,6 +144,10 @@ async fn write_worker(
         writer.binary_appends()
     } else {
         writer
+    };
+    let writer = match &schema_feed {
+        Some(feed) => writer.with_schema_feed(feed),
+        None => writer,
     };
     let autotuned = autotuned.map(|tune| writer.autotuned(tune));
     let batched = batched.map(|batching| writer.batched(batching));
@@ -409,6 +415,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client.wcl(&script).await?;
         pre_split(&client, &feed_names, env_u64("BENCH_RANGES", 1)).await?;
     }
+    let use_schema = env_u64("BENCH_SCHEMA", 0) != 0;
+    if use_schema && !provisioned {
+        let schema_def = r#"{"type":"object","required":["id","amount","currency","pad"],"properties":{"id":{"type":"string","minLength":3},"amount":{"type":"number","minimum":0},"currency":{"type":"string","minLength":3},"pad":{"type":"string"}},"additionalProperties":false}"#;
+        for feed in &feed_names {
+            client
+                .update_schema(
+                    feed,
+                    schema_def,
+                    whitewater::SchemaTarget::Message,
+                    whitewater::SchemaType::Json,
+                    Some(whitewater::SchemaCompatibility::Backward),
+                )
+                .await?;
+        }
+    }
+    if use_schema {
+        client.set_schema_cache_ttl(std::time::Duration::from_secs(60));
+    }
 
     // writer -> feed assignment determines per-feed expected read counts.
     let shares: Vec<u64> = (0..writers)
@@ -427,7 +451,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if mode != "read" {
         let stats = std::sync::Arc::new(WriteStats::default());
-        let payload = vec![0xAB; payload_bytes];
+        let payload = if use_schema {
+            let prefix = br#"{"id":"ord-000001","amount":125.5,"currency":"EUR","pad":""#;
+            let suffix_json = br#""}"#;
+            let pad_len = payload_bytes.saturating_sub(prefix.len() + suffix_json.len());
+            let mut buf = Vec::with_capacity(payload_bytes);
+            buf.extend_from_slice(prefix);
+            buf.extend(std::iter::repeat_n(b'a', pad_len));
+            buf.extend_from_slice(suffix_json);
+            buf
+        } else {
+            vec![0xAB; payload_bytes]
+        };
         let started = Instant::now();
         let mut handles = Vec::with_capacity(writers);
         for index in 0..writers {
@@ -443,6 +478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         max_in_flight: env_u64("BENCH_IN_FLIGHT", 5) as usize,
                     }),
                     binary_appends: binary_writes,
+                    schema_feed: use_schema.then(|| feed_names[index % feeds].clone()),
                     share: shares[index],
                     batch,
                     payload: payload.clone(),
@@ -468,6 +504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "writers": writers,
             "batch": batch,
             "feeds": feeds,
+            "schema": use_schema,
             "seconds": elapsed,
             "records_per_sec": acknowledged as f64 / elapsed,
             "mib_per_sec": (acknowledged * payload_bytes as u64) as f64 / elapsed / 1_048_576.0,

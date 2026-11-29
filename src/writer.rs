@@ -99,6 +99,16 @@ impl Writer {
         writer
     }
 
+    /// Bind this Writer's target Feed in the client's Schema Registry
+    /// state so `append`, `append_batch`, and `PumpedWriter` validate
+    /// records against the Feed's active schema.
+    pub fn with_schema_feed(&self, feed: &str) -> Self {
+        self.client
+            .schema_state
+            .register_writer_feed(&self.name, feed);
+        self.clone()
+    }
+
     /// Append a batch as one request; per-record `request_id`s keep the
     /// same retry contract as `append`. Records carry no Metadata —
     /// [`Writer::append_items`] is the form that ships it.
@@ -235,6 +245,8 @@ pub use crate::autotune::{AutoTune, Batching};
 #[derive(Clone)]
 pub struct PumpedWriter {
     tx: tokio::sync::mpsc::UnboundedSender<Op>,
+    client: Client,
+    writer_name: String,
 
     /// Live tuner state under `autotuned`; absent under `batched`
     /// where the cap is fixed.
@@ -564,6 +576,11 @@ impl PumpedWriter {
     /// Queue one [`AppendItem`] — the same coalesced contract as
     /// [`PumpedWriter::append`], plus per-record Metadata.
     pub async fn append_item(&self, item: AppendItem) -> Result<AppendOutcome, SdkError> {
+        if let Some(feed) = self.client.schema_state.feed_for_writer(&self.writer_name) {
+            self.client
+                .validate_resource_write(&feed, &item.key, &item.payload)
+                .await?;
+        }
         let (done, wait) = tokio::sync::oneshot::channel();
         self.pending.fetch_add(1, Ordering::Relaxed);
         self.tx
@@ -643,6 +660,8 @@ impl Writer {
         );
         PumpedWriter {
             tx,
+            client: self.client.clone(),
+            writer_name: self.name.clone(),
             auto: None,
             fixed_cap: batching.max_batch,
             pending,
@@ -663,6 +682,8 @@ impl Writer {
         spawn_pump(self.clone(), rx, Tuner::Auto(auto.clone()), pending.clone());
         PumpedWriter {
             tx,
+            client: self.client.clone(),
+            writer_name: self.name.clone(),
             auto: Some(auto),
             fixed_cap: 0,
             pending,
