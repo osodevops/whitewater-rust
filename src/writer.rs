@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::client::Client;
@@ -93,6 +93,53 @@ impl Writer {
     /// Appends stay idempotent: the request_ids ride inside the frames.
     /// JSON remains the default; unsupported Transports answer
     /// [`SdkError::Refused`].
+    pub fn encode_batch_shared_payload(
+        &self,
+        records: &[(Uuid, [u8; 16], i64)],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let empty_meta = BTreeMap::new();
+        let frames: Vec<crate::frame::AppendFrame<'_>> = records
+            .iter()
+            .map(|(req_id, key, ev_ns)| crate::frame::AppendFrame {
+                writer: &self.name,
+                request_id: *req_id,
+                session_epoch: self.session_epoch,
+                event_time_ns: Some(*ev_ns),
+                use_compression: self.client.use_compression,
+                key: key.as_slice(),
+                payload,
+                metadata: &empty_meta,
+            })
+            .collect();
+        crate::frame::encode_append_page(&frames)
+    }
+
+    pub async fn send_encoded_batch_on(
+        &self,
+        endpoint: &str,
+        page: &[u8],
+    ) -> Result<Vec<AppendOutcome>, SdkError> {
+        self.client
+            .call_binary_outcomes_on(endpoint, "/v1/writers/append-batch", page)
+            .await
+    }
+
+    pub fn pin_to(&self, endpoint: impl Into<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.pinned = std::sync::Arc::new(std::sync::Mutex::new(endpoint.into()));
+        cloned
+    }
+
+    pub async fn validate_schema_once(&self, key: &[u8], payload: &[u8]) -> Result<(), SdkError> {
+        if let Some(feed) = self.client.schema_state.feed_for_writer(&self.name) {
+            self.client
+                .validate_resource_write(&feed, key, payload)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub fn binary_appends(&self) -> Self {
         let mut writer = self.clone();
         writer.binary_appends = true;
@@ -206,19 +253,13 @@ impl Writer {
                 metadata: &item.metadata,
             })
             .collect();
-        let body = self
-            .client
-            .session_call_binary_body(
+        self.client
+            .session_call_binary_outcomes(
                 &self.pinned,
                 "/v1/writers/append-batch",
                 &crate::frame::encode_append_page(&frames),
             )
-            .await?;
-        let outcomes = body
-            .get("results")
-            .and_then(Value::as_array)
-            .ok_or_else(|| SdkError::Protocol("append-batch returned no results".to_owned()))?;
-        outcomes.iter().map(decode_append_outcome).collect()
+            .await
     }
 }
 

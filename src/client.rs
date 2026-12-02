@@ -141,6 +141,7 @@ impl Client {
     }
 
     /// Binary-body append against a named base — no rotation.
+    #[allow(dead_code)]
     pub(crate) async fn call_on_binary_body(
         &self,
         base: &str,
@@ -245,7 +246,45 @@ impl Client {
     }
 
     /// Binary-append variant of [`Client::session_call`] — same
-    /// pin-then-failover contract for FSA1 frame bodies.
+    pub(crate) async fn call_binary_outcomes_on(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+        self.transport
+            .request_binary_outcomes(base, path, body, &self.api_key)
+            .await
+    }
+
+    pub(crate) async fn session_call_binary_outcomes(
+        &self,
+        pinned: &std::sync::Arc<std::sync::Mutex<String>>,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+        let base = pinned.lock().expect("pinned base").clone();
+        match self
+            .transport
+            .request_binary_outcomes(&base, path, body, &self.api_key)
+            .await
+        {
+            Err(SdkError::Transport(_)) => {
+                let fallback = self.base().to_owned();
+                let result = self
+                    .transport
+                    .request_binary_outcomes(&fallback, path, body, &self.api_key)
+                    .await;
+                if result.is_ok() {
+                    *pinned.lock().expect("pinned base") = fallback;
+                }
+                result
+            }
+            other => other,
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn session_call_binary_body(
         &self,
         pinned: &std::sync::Arc<std::sync::Mutex<String>>,
@@ -430,7 +469,16 @@ impl Client {
     }
 
     /// Bind a declared Writer for appends: `OPEN WRITER SESSION` pins the
-    /// session epoch the server fences every append against.
+    pub fn bind_writer_at_epoch(&self, name: &str, session_epoch: u64) -> Writer {
+        Writer {
+            client: self.clone(),
+            name: name.to_owned(),
+            session_epoch,
+            pinned: std::sync::Arc::new(std::sync::Mutex::new(self.base().to_owned())),
+            binary_appends: false,
+        }
+    }
+
     pub(crate) async fn writer(&self, name: &str) -> Result<Writer, SdkError> {
         let base = self.base().to_owned();
         let results = self.wcl(&format!("OPEN WRITER SESSION {name};")).await?;

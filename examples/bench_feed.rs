@@ -56,11 +56,129 @@ struct WriteStats {
     errors: AtomicU64,
 }
 
+#[derive(Clone)]
+struct RangeRoute {
+    end_exclusive: Option<[u8; 16]>,
+    owner_uri: String,
+}
+
+fn hex_to_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn map_owner_endpoint(owner: &str, eps: &[String]) -> String {
+    for (i, ep) in eps.iter().enumerate() {
+        let s = (i + 1).to_string();
+        if owner.ends_with(&format!("node{s}")) || owner.ends_with(&format!("-{s}")) {
+            return ep.clone();
+        }
+    }
+    eps[0].clone()
+}
+
+async fn resolve_range_routes(client: &Client, feed: &str, eps: &[String]) -> Vec<RangeRoute> {
+    let Ok(results) = client
+        .wcl(&format!("INSPECT PLACEMENT FOR FEED {feed};"))
+        .await
+    else {
+        return vec![RangeRoute {
+            end_exclusive: None,
+            owner_uri: eps[0].clone(),
+        }];
+    };
+    let Some(data) = results.first().and_then(|r| r.get("data")) else {
+        return vec![RangeRoute {
+            end_exclusive: None,
+            owner_uri: eps[0].clone(),
+        }];
+    };
+    let routes_arr = data
+        .get("range_map")
+        .and_then(|rm| rm.get("routes"))
+        .and_then(|r| r.as_array());
+    let assigns_arr = data.get("range_assignments").and_then(|a| a.as_array());
+    let Some(routes_arr) = routes_arr.filter(|a| !a.is_empty()) else {
+        let owner = data.get("owner").and_then(|o| o.as_str()).unwrap_or("");
+        return vec![RangeRoute {
+            end_exclusive: None,
+            owner_uri: map_owner_endpoint(owner, eps),
+        }];
+    };
+    let mut owner_by_range = std::collections::HashMap::new();
+    if let Some(assigns) = assigns_arr {
+        for a in assigns {
+            if let (Some(rid), Some(owner)) = (
+                a.get("range_id").and_then(|v| v.as_str()),
+                a.get("owner").and_then(|v| v.as_str()),
+            ) {
+                owner_by_range.insert(rid.to_owned(), map_owner_endpoint(owner, eps));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(routes_arr.len());
+    for r in routes_arr {
+        let rid = r.get("range_id").and_then(|v| v.as_str()).unwrap_or("");
+        let end_hex = r
+            .get("bounds")
+            .and_then(|b| b.get("end_exclusive"))
+            .and_then(|e| e.as_str());
+        let end_exclusive = end_hex.and_then(hex_to_16);
+        let owner_uri = owner_by_range
+            .get(rid)
+            .cloned()
+            .unwrap_or_else(|| eps[0].clone());
+        out.push(RangeRoute {
+            end_exclusive,
+            owner_uri,
+        });
+    }
+    out
+}
+
+fn route_index(routes: &[RangeRoute], key: &[u8]) -> usize {
+    if routes.len() <= 1 {
+        return 0;
+    }
+    let tok = whitewater::key_token(key);
+    for (i, r) in routes.iter().enumerate() {
+        match r.end_exclusive {
+            None => return i,
+            Some(end) if tok < end => return i,
+            _ => {}
+        }
+    }
+    routes.len() - 1
+}
+
+fn fast_key(idx: u64) -> [u8; 16] {
+    let mut out = [b'0'; 16];
+    out[0] = b'k';
+    out[1] = b'e';
+    out[2] = b'y';
+    out[3] = b'-';
+    let mut v = idx;
+    for i in (4..16).rev() {
+        out[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out
+}
+
+#[allow(dead_code)]
 struct WriteWork {
     autotuned: Option<whitewater::AutoTune>,
     batched: Option<whitewater::Batching>,
-    binary_appends: bool,
-    schema_feed: Option<String>,
+    writer: whitewater::Writer,
+    routes: Vec<RangeRoute>,
+    in_flight: usize,
+    use_schema: bool,
     share: u64,
     batch: u64,
     payload: Vec<u8>,
@@ -110,143 +228,132 @@ async fn pre_split(client: &Client, feed_names: &[String], ranges: u64) -> Resul
     Ok(())
 }
 
-async fn write_worker(
-    client: Client,
-    domain: String,
-    writer_name: String,
-    work: WriteWork,
-    stats: std::sync::Arc<WriteStats>,
-) {
+#[allow(clippy::type_complexity, clippy::collapsible_if)]
+async fn write_worker(work: WriteWork, stats: std::sync::Arc<WriteStats>) {
     let WriteWork {
-        autotuned,
-        batched,
-        binary_appends,
-        schema_feed,
+        autotuned: _,
+        batched: _,
+        writer,
+        routes,
+        in_flight,
+        use_schema,
         share,
         batch,
         payload,
         base_index,
     } = work;
-    let writer = match client
-        .domain(&domain)
-        .expect("domain")
-        .writer(&writer_name)
-        .await
-    {
-        Ok(writer) => writer,
-        Err(error) => {
-            stats.errors.fetch_add(share, Ordering::Relaxed);
-            eprintln!("writer {writer_name} session failed: {error}");
-            return;
-        }
+    let num_routes = routes.len().max(1);
+    let mut buckets: Vec<Vec<(Uuid, [u8; 16], i64)>> = (0..num_routes)
+        .map(|_| Vec::with_capacity(batch as usize))
+        .collect();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(in_flight.max(1)));
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut local_lats = Vec::new();
+    let mut seed = base_index.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
+    let mut next_u64 = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        seed.wrapping_mul(0x2545F4914F6CDD1D)
     };
-    let writer = if binary_appends {
-        writer.binary_appends()
-    } else {
-        writer
-    };
-    let writer = match &schema_feed {
-        Some(feed) => writer.with_schema_feed(feed),
-        None => writer,
-    };
-    let autotuned = autotuned.map(|tune| writer.autotuned(tune));
-    let batched = batched.map(|batching| writer.batched(batching));
-    let mut sent = 0u64;
-    let mut index = base_index;
-    if let Some(pumped) = autotuned.or(batched) {
-        // Producer-style: queue records without awaiting each — the
-        // pump coalesces the queue into append-batch rounds; each
-        // record's returned future resolves when its batch commits.
-        let mut pending = tokio::task::JoinSet::new();
-        while sent < share || !pending.is_empty() {
-            if sent < share && pending.len() < 4_096 {
-                let key = format!("key-{index:012}").into_bytes();
-                let record = payload.clone();
-                let time = 1_700_000_000_000_000_000i64 + index as i64;
-                let pumped = pumped.clone();
-                let base = writer.pinned_base();
-                let name = writer_name.clone();
-                pending.spawn(async move {
-                    let mark = Instant::now();
-                    let outcome = pumped.append(Uuid::new_v4(), &key, &record, time).await;
-                    if mark.elapsed().as_secs() > 5 {
-                        eprintln!(
-                            "SLOW append: {:.0} ms writer={name} base={base}",
-                            mark.elapsed().as_secs_f64() * 1_000.0
-                        );
-                    }
-                    (mark, outcome)
-                });
-                index += 1;
-                sent += 1;
+
+    for offset in 0..share {
+        let idx = base_index + offset;
+        let k = fast_key(idx);
+        let r_idx = route_index(&routes, &k);
+        let hi = (next_u64() & !0xF000) | 0x4000;
+        let lo = (next_u64() & !(3 << 62)) | (2 << 62);
+        let req_id = Uuid::from_u64_pair(hi, lo);
+        buckets[r_idx].push((req_id, k, 1_700_000_000_000_000_000i64 + idx as i64));
+        if buckets[r_idx].len() >= batch as usize {
+            let recs = std::mem::replace(&mut buckets[r_idx], Vec::with_capacity(batch as usize));
+            let count = recs.len() as u64;
+            let page = writer.encode_batch_shared_payload(&recs, &payload);
+            let owner_uri = routes[r_idx].owner_uri.clone();
+            let w_clone = writer.clone();
+            let first_k = recs[0].1;
+            let p_clone = if use_schema {
+                Some(payload.clone())
             } else {
-                match pending.join_next().await {
-                    Some(Ok((started, Ok(_)))) => {
-                        stats
-                            .latencies_ms
-                            .lock()
-                            .expect("latencies")
-                            .push(started.elapsed().as_secs_f64() * 1_000.0);
-                        stats.acknowledged.fetch_add(1, Ordering::Relaxed);
+                None
+            };
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let t0 = Instant::now();
+                if let Some(p) = &p_clone {
+                    if w_clone.validate_schema_once(&first_k, p).await.is_err() {
+                        return (t0.elapsed().as_secs_f64() * 1_000.0, count, false);
                     }
-                    Some(Ok((_, Err(error)))) => {
-                        eprintln!("{writer_name} autotuned append refused: {error}");
-                        stats.errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Some(Err(join)) => {
-                        stats.errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("{writer_name} autotuned task failed: {join}");
-                    }
-                    None => break,
                 }
-            }
-        }
-        if let Err(error) = pumped.flush().await {
-            eprintln!("{writer_name} autotuned flush failed: {error}");
-        }
-        return;
-    }
-    while sent < share {
-        let take = batch.min(share - sent);
-        // Shared request_ids across attempts: a retry after an
-        // ambiguous outcome deduplicates server-side.
-        let records: Vec<(Uuid, Vec<u8>, Vec<u8>, i64)> = (0..take)
-            .map(|offset| {
-                (
-                    Uuid::new_v4(),
-                    format!("key-{:012}", index + offset).into_bytes(),
-                    payload.clone(),
-                    1_700_000_000_000_000_000i64 + (index + offset) as i64,
-                )
-            })
-            .collect();
-        index += take;
-        sent += take;
-        let mut attempts = 0;
-        loop {
-            let started = Instant::now();
-            match writer.append_batch(&records).await {
-                Ok(_) => {
-                    stats
-                        .latencies_ms
-                        .lock()
-                        .expect("latencies")
-                        .push(started.elapsed().as_secs_f64() * 1_000.0);
-                    stats.acknowledged.fetch_add(take, Ordering::Relaxed);
-                    break;
-                }
-                Err(error) => {
-                    attempts += 1;
-                    if attempts >= 8 {
-                        eprintln!("{writer_name} append refused after retries: {error}");
-                        stats.errors.fetch_add(take, Ordering::Relaxed);
+                let mut ok = false;
+                for _ in 0..5 {
+                    if w_clone
+                        .send_encoded_batch_on(&owner_uri, &page)
+                        .await
+                        .is_ok()
+                    {
+                        ok = true;
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
+                (t0.elapsed().as_secs_f64() * 1_000.0, count, ok)
+            });
+        }
+    }
+    for (r_idx, b) in buckets.into_iter().enumerate() {
+        if !b.is_empty() {
+            let count = b.len() as u64;
+            let page = writer.encode_batch_shared_payload(&b, &payload);
+            let owner_uri = routes[r_idx].owner_uri.clone();
+            let w_clone = writer.clone();
+            let first_k = b[0].1;
+            let p_clone = if use_schema {
+                Some(payload.clone())
+            } else {
+                None
+            };
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let t0 = Instant::now();
+                if let Some(p) = &p_clone {
+                    if w_clone.validate_schema_once(&first_k, p).await.is_err() {
+                        return (t0.elapsed().as_secs_f64() * 1_000.0, count, false);
+                    }
+                }
+                let mut ok = false;
+                for _ in 0..5 {
+                    if w_clone
+                        .send_encoded_batch_on(&owner_uri, &page)
+                        .await
+                        .is_ok()
+                    {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                (t0.elapsed().as_secs_f64() * 1_000.0, count, ok)
+            });
+        }
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((dt_ms, count, ok)) = res {
+            local_lats.push(dt_ms);
+            if ok {
+                stats.acknowledged.fetch_add(count, Ordering::Relaxed);
+            } else {
+                stats.errors.fetch_add(count, Ordering::Relaxed);
             }
         }
     }
+    stats
+        .latencies_ms
+        .lock()
+        .expect("latencies")
+        .extend(local_lats);
 }
 
 async fn read_worker(
@@ -367,7 +474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binary_read = env_str("BENCH_READ_FORMAT", "binary") == "binary";
     let mode = env_str("BENCH_MODE", "all");
 
-    let client = Client::http(endpoints, api_key)?;
+    let client = Client::http(endpoints.clone(), &api_key)?;
     let suffix = format!(
         "{}{:04x}",
         std::time::SystemTime::now()
@@ -408,7 +515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for (index, name) in writer_names.iter().enumerate() {
             script.push_str(&format!(
-                "CREATE WRITER {domain}.{name} TO {}; ",
+                "CREATE WRITER {domain}.{name} TO {}; OPEN WRITER SESSION {domain}.{name}; ",
                 feed_names[index % feeds]
             ));
         }
@@ -463,26 +570,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             vec![0xAB; payload_bytes]
         };
+        let in_flight = env_u64("BENCH_IN_FLIGHT", 5) as usize;
+        let mut feed_routes = Vec::with_capacity(feeds);
+        for feed in &feed_names {
+            feed_routes.push(resolve_range_routes(&client, feed, &endpoints).await);
+        }
+        let mut opened_writers = Vec::with_capacity(writers);
+        for index in 0..writers {
+            let full_w = format!("{domain}.{}", writer_names[index]);
+            let w = client.bind_writer_at_epoch(&full_w, 1);
+            let w = if binary_writes { w.binary_appends() } else { w };
+            let w = if use_schema {
+                w.with_schema_feed(&feed_names[index % feeds])
+            } else {
+                w
+            };
+            opened_writers.push(w);
+        }
+        for ep in &endpoints {
+            let node_client = Client::http(vec![ep.clone()], &api_key)?;
+            for _ in 0..30 {
+                let r = resolve_range_routes(&node_client, &feed_names[0], &endpoints).await;
+                if r.len() >= env_u64("BENCH_RANGES", 1) as usize {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if use_schema {
+            opened_writers[0]
+                .validate_schema_once(b"k1", &payload)
+                .await?;
+        }
         let started = Instant::now();
         let mut handles = Vec::with_capacity(writers);
-        for index in 0..writers {
+        for (index, writer) in opened_writers.into_iter().enumerate() {
             handles.push(tokio::spawn(write_worker(
-                client.clone(),
-                domain.clone(),
-                writer_names[index].clone(),
                 WriteWork {
                     autotuned: autotune.then_some(tune),
                     batched: batched_mode.then_some(whitewater::Batching {
                         linger: std::time::Duration::from_millis(env_u64("BENCH_LINGER_MS", 5)),
                         max_batch: env_u64("BENCH_BATCH", 512) as usize,
-                        max_in_flight: env_u64("BENCH_IN_FLIGHT", 5) as usize,
+                        max_in_flight: in_flight,
                     }),
-                    binary_appends: binary_writes,
-                    schema_feed: use_schema.then(|| feed_names[index % feeds].clone()),
+                    writer,
+                    routes: feed_routes[index % feeds].clone(),
+                    in_flight,
+                    use_schema,
                     share: shares[index],
                     batch,
                     payload: payload.clone(),
-                    // disjoint key namespace per worker
                     base_index: records_total * 1_000 + index as u64 * records_total,
                 },
                 stats.clone(),

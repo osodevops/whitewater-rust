@@ -136,6 +136,29 @@ pub trait Transport: Send + Sync {
             "binary append is not supported by this Transport".to_owned(),
         ))
     }
+
+    async fn request_binary_outcomes(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+        api_key: &str,
+    ) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+        let reply = self.request_binary_body(base, path, body, api_key).await?;
+        if (200..300).contains(&reply.status) {
+            let outcomes = reply
+                .body
+                .get("results")
+                .and_then(Value::as_array)
+                .ok_or_else(|| SdkError::Protocol("append-batch returned no results".to_owned()))?;
+            outcomes
+                .iter()
+                .map(crate::model::decode_append_outcome)
+                .collect()
+        } else {
+            Err(crate::error::map_error(reply.status, &reply.body))
+        }
+    }
 }
 
 /// One frame-page exchange: the status line plus, on success, the
@@ -217,6 +240,57 @@ impl Transport for HttpTransport {
         let status = response.status().as_u16();
         let body = response.json::<Value>().await.unwrap_or(Value::Null);
         Ok(TransportReply { status, body })
+    }
+
+    async fn request_binary_outcomes(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+        api_key: &str,
+    ) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(api_key)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.whitewater.frames",
+            )
+            .header(reqwest::header::ACCEPT, "application/vnd.whitewater.frames")
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    SdkError::Transport(format!("timeout: {url}"))
+                } else {
+                    SdkError::Transport(error.to_string())
+                }
+            })?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| SdkError::Transport(error.to_string()))?;
+        if (200..300).contains(&status) {
+            if bytes.len() >= 4 && &bytes[..4] == b"FSB1" {
+                return crate::frame::decode_fsb1_response(&bytes);
+            }
+            let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let outcomes = json_val
+                .get("results")
+                .and_then(Value::as_array)
+                .ok_or_else(|| SdkError::Protocol("append-batch returned no results".to_owned()))?;
+            outcomes
+                .iter()
+                .map(crate::model::decode_append_outcome)
+                .collect()
+        } else {
+            let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Err(crate::error::map_error(status, &json_val))
+        }
     }
 
     async fn request_binary(

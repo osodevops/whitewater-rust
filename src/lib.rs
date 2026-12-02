@@ -100,3 +100,5 @@ pub use transport::{
 pub use typed::{Extractor, IndexBound, IndexPage, IndexQuery, TypedValue};
 pub use typed_store::{IterateRows, Lookup, Row, RowPage, Store};
 pub use writer::{AppendItem, PumpedWriter, Writer};
+
+pub use frame::key_token;

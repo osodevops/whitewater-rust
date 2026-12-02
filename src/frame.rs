@@ -423,6 +423,112 @@ pub fn encode_append_page(records: &[AppendFrame<'_>]) -> Vec<u8> {
     page
 }
 
+const BLAKE3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const BLAKE3_SCHED: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+
+#[inline]
+fn b3_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(12);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(my);
+    v[d] = (v[d] ^ v[a]).rotate_right(8);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(7);
+}
+
+/// Compute the 16-byte KeyToken (first 16 bytes of BLAKE3(key)) for keys <= 64 bytes.
+pub fn key_token(key: &[u8]) -> [u8; 16] {
+    let len = key.len().min(64);
+    let mut m = [0u32; 16];
+    for (i, &byte) in key[..len].iter().enumerate() {
+        m[i >> 2] |= (byte as u32) << ((i & 3) << 3);
+    }
+    let mut v = [
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        BLAKE3_IV[4],
+        BLAKE3_IV[5],
+        BLAKE3_IV[6],
+        BLAKE3_IV[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        0,
+        0,
+        len as u32,
+        11,
+    ];
+    for s in &BLAKE3_SCHED {
+        b3_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        b3_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        b3_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        b3_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        b3_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        b3_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        b3_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        b3_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    let mut out = [0u8; 16];
+    for i in 0..4 {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&(v[i] ^ v[i + 8]).to_le_bytes());
+    }
+    out
+}
+
+/// Decode a binary `FSB1` batch append response directly into `Vec<AppendOutcome>`.
+pub(crate) fn decode_fsb1_response(
+    bytes: &[u8],
+) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+    if bytes.len() < 41 || &bytes[..4] != b"FSB1" {
+        return Err(corrupt("not an FSB1 response"));
+    }
+    let mut reader = Cursor::new(&bytes[4..]);
+    let count = reader.be_u32("fsb1 count")? as usize;
+    let rec_count = reader.be_u32("fsb1 rec_count")? as u64;
+    let rec_bytes = reader.be_u32("fsb1 rec_bytes")? as u64;
+    let pressure = f64::from_bits(reader.be_u64("fsb1 pressure")?);
+    let retry_after_ms = reader.be_u64("fsb1 retry_after")?;
+    let max_frame_bytes = reader.be_u64("fsb1 max_frame")?;
+    let _batch_hot = reader.take(1, "fsb1 batch_hot")?[0] != 0;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let message_id = Uuid::from_slice(reader.take(16, "fsb1 msg_id")?)
+            .map_err(|_| corrupt("fsb1 msg_id"))?;
+        let flags = reader.take(2, "fsb1 item flags")?;
+        let deduplicated = flags[0] != 0;
+        let hot_key = flags[1] != 0;
+        let cur_len = reader.be_u16("fsb1 cursor len")? as usize;
+        let cursor = std::str::from_utf8(reader.take(cur_len, "fsb1 cursor")?)
+            .map_err(|_| corrupt("fsb1 cursor utf8"))?
+            .to_owned();
+        let _ = (rec_bytes, pressure, max_frame_bytes);
+        out.push(crate::model::AppendOutcome {
+            message_id,
+            cursor,
+            deduplicated,
+            hot_key,
+            recommended_batch_count: (rec_count > 0).then_some(rec_count),
+            retry_after_ms: (retry_after_ms > 0).then_some(retry_after_ms),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
