@@ -537,3 +537,7 @@ contract.
 | `wcl(script)` `commands(Vec<Value>)` `Writer`/`Reader`/`Member`/`StateStore` | script, raw commands | Byte-level wire access |
 | `SdkError` | `retryable()` | `Refused` `StaleEpoch` `Sequence` `LeaseBusy` `LeaseStale` `LeaseCapacity` `Conflict` `Ambiguous` `Unavailable` `IndexBehind` `IncompatibleServer` `Protocol` `Codec` |
 | `Transport` trait | scripted stub | Full-stack test seam |
+
+## License
+
+Apache-2.0 — Copyright 2026 Finnstream Oy. See [LICENSE](LICENSE).
