@@ -156,6 +156,14 @@ pub struct MutationOutcome {
 pub struct StoreRow {
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
+    /// Optional record Metadata the writing mutation carried — the same
+    /// writer-supplied key/value bytes Feed records accept. Empty when the
+    /// row was written without metadata (or the server predates row
+    /// metadata).
+    pub metadata: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds of the mutation that last wrote the row;
+    /// zero when the server predates row update times.
+    pub updated_at_ns: i64,
 }
 
 /// Freshness + identity envelope every StateStore read reports.
@@ -213,7 +221,31 @@ fn decode_store_row(value: &Value, key_field: &str) -> Result<StoreRow, SdkError
     Ok(StoreRow {
         key: decode(key_field)?,
         payload: decode("payload_base64")?,
+        metadata: decode_row_metadata(value),
+        updated_at_ns: decode_row_updated_at_ns(value),
     })
+}
+
+/// Optional row Metadata — tolerant of servers predating the field.
+fn decode_row_metadata(value: &Value) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut metadata = std::collections::BTreeMap::new();
+    if let Some(object) = value.get("metadata_base64").and_then(Value::as_object) {
+        for (name, raw) in object {
+            if let Some(decoded) = raw.as_str().and_then(|text| STANDARD.decode(text).ok()) {
+                metadata.insert(name.clone(), decoded);
+            }
+        }
+    }
+    metadata
+}
+
+/// Row write time as decimal-string or number — tolerant of older servers.
+fn decode_row_updated_at_ns(value: &Value) -> i64 {
+    match value.get("updated_at_ns") {
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn decode_freshness(body: &Value) -> ReadFreshness {
@@ -499,6 +531,42 @@ impl StateStore {
         payload: &[u8],
         named: &[(String, Vec<TypedValue>)],
     ) -> Result<MutationOutcome, SdkError> {
+        self.put_row_full(
+            mutation_id,
+            key,
+            payload,
+            named,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Put one row carrying optional record Metadata — the same
+    /// writer-supplied key/value bytes Feed records accept. The mutation
+    /// id generates per call; [`Self::put_row_full`] binds a stable one.
+    /// A put replaces the row wholesale: pass the metadata the row should
+    /// keep, or an empty map to write the row without metadata.
+    pub async fn put_row_with_metadata(
+        &self,
+        key: &[u8],
+        payload: &[u8],
+        named: &[(String, Vec<TypedValue>)],
+        metadata: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<MutationOutcome, SdkError> {
+        self.put_row_full(Uuid::new_v4(), key, payload, named, metadata)
+            .await
+    }
+
+    /// The full put primitive: explicit idempotency identity, named-key
+    /// postings, and optional record Metadata.
+    pub async fn put_row_full(
+        &self,
+        mutation_id: Uuid,
+        key: &[u8],
+        payload: &[u8],
+        named: &[(String, Vec<TypedValue>)],
+        metadata: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<MutationOutcome, SdkError> {
         self.client
             .validate_resource_write(&self.name, key, payload)
             .await?;
@@ -510,6 +578,10 @@ impl StateStore {
                     "values": values.iter().map(wire_typed).collect::<Vec<_>>(),
                 })
             })
+            .collect();
+        let metadata_wire: serde_json::Map<String, Value> = metadata
+            .iter()
+            .map(|(name, value)| (name.clone(), json!(STANDARD.encode(value))))
             .collect();
         let body = self
             .client
@@ -524,6 +596,7 @@ impl StateStore {
                         "key_base64": STANDARD.encode(key),
                         "payload_base64": STANDARD.encode(payload),
                         "named": named_wire,
+                        "metadata_base64": metadata_wire,
                     },
                 })),
             )
@@ -627,6 +700,8 @@ impl StateStore {
                     .ok_or_else(|| {
                         SdkError::Protocol("lookup found a row without payload".to_owned())
                     })?,
+                metadata: decode_row_metadata(&body),
+                updated_at_ns: decode_row_updated_at_ns(&body),
             }),
             _ => None,
         };
@@ -785,6 +860,20 @@ impl<'a> MutationScope<'a, StateStore> {
     ) -> Result<MutationOutcome, SdkError> {
         self.store
             .put_row_with_id(self.mutation_id, key, payload, named)
+            .await
+    }
+
+    /// Put one row carrying optional record Metadata under the scope's
+    /// idempotency identity.
+    pub async fn put_row_with_metadata(
+        &self,
+        key: &[u8],
+        payload: &[u8],
+        named: &[(String, Vec<TypedValue>)],
+        metadata: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<MutationOutcome, SdkError> {
+        self.store
+            .put_row_full(self.mutation_id, key, payload, named, metadata)
             .await
     }
 
