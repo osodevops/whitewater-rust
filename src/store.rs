@@ -161,9 +161,15 @@ pub struct StoreRow {
     /// row was written without metadata (or the server predates row
     /// metadata).
     pub metadata: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds when the row was first created; zero when
+    /// the server predates row creation times.
+    pub created_at_ns: i64,
     /// Unix epoch nanoseconds of the mutation that last wrote the row;
     /// zero when the server predates row update times.
     pub updated_at_ns: i64,
+    /// Monotonic per-row write counter (1 on create, incremented on update);
+    /// zero when the server predates row update counts.
+    pub update_count: u64,
 }
 
 /// Freshness + identity envelope every StateStore read reports.
@@ -222,7 +228,9 @@ fn decode_store_row(value: &Value, key_field: &str) -> Result<StoreRow, SdkError
         key: decode(key_field)?,
         payload: decode("payload_base64")?,
         metadata: decode_row_metadata(value),
-        updated_at_ns: decode_row_updated_at_ns(value),
+        created_at_ns: decode_row_i64(value, "created_at_ns"),
+        updated_at_ns: decode_row_i64(value, "updated_at_ns"),
+        update_count: decode_row_u64(value, "update_count"),
     })
 }
 
@@ -239,11 +247,20 @@ fn decode_row_metadata(value: &Value) -> std::collections::BTreeMap<String, Vec<
     metadata
 }
 
-/// Row write time as decimal-string or number — tolerant of older servers.
-fn decode_row_updated_at_ns(value: &Value) -> i64 {
-    match value.get("updated_at_ns") {
+/// Row timestamp as decimal-string or number — tolerant of older servers.
+fn decode_row_i64(value: &Value, field: &str) -> i64 {
+    match value.get(field) {
         Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
         Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Row counter as number or decimal-string — tolerant of older servers.
+fn decode_row_u64(value: &Value, field: &str) -> u64 {
+    match value.get(field) {
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
         _ => 0,
     }
 }
@@ -701,7 +718,9 @@ impl StateStore {
                         SdkError::Protocol("lookup found a row without payload".to_owned())
                     })?,
                 metadata: decode_row_metadata(&body),
-                updated_at_ns: decode_row_updated_at_ns(&body),
+                created_at_ns: decode_row_i64(&body, "created_at_ns"),
+                updated_at_ns: decode_row_i64(&body, "updated_at_ns"),
+                update_count: decode_row_u64(&body, "update_count"),
             }),
             _ => None,
         };
