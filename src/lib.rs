@@ -62,7 +62,7 @@ mod typed;
 mod typed_store;
 mod writer;
 
-pub use autotune::{AutoTune, Batching};
+pub use autotune::{AutoTune, Batching, PerformanceSlider, PredictiveAutoTuner, VirtualClock};
 pub use client::Client;
 pub use codec::Codec;
 pub use consumer::{ConsumerHandle, FeedConsumer, ReaderStart};
