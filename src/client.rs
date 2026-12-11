@@ -469,6 +469,10 @@ impl Client {
     }
 
     /// Bind a declared Writer for appends: `OPEN WRITER SESSION` pins the
+    pub(crate) fn bases(&self) -> &[String] {
+        &self.bases
+    }
+
     pub fn bind_writer_at_epoch(&self, name: &str, session_epoch: u64) -> Writer {
         Writer {
             client: self.clone(),
@@ -476,31 +480,34 @@ impl Client {
             session_epoch,
             pinned: std::sync::Arc::new(std::sync::Mutex::new(self.base().to_owned())),
             binary_appends: false,
+            route_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::writer::WriterRouteCache::default(),
+            )),
         }
     }
 
     pub(crate) async fn writer(&self, name: &str) -> Result<Writer, SdkError> {
         let base = self.base().to_owned();
         let results = self.wcl(&format!("OPEN WRITER SESSION {name};")).await?;
-        let epoch = results
+        let data = results
             .iter()
-            .filter_map(|result| {
-                result
-                    .get("data")
-                    .and_then(|data| data.get("session_epoch"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| result.get("session_epoch").and_then(Value::as_u64))
-            })
-            .next()
+            .find_map(|result| result.get("data").or(Some(result)));
+        let epoch = data
+            .and_then(|node| node.get("session_epoch"))
+            .and_then(Value::as_u64)
             .ok_or_else(|| {
                 SdkError::Protocol("OPEN WRITER SESSION returned no epoch".to_owned())
             })?;
+        let cache = data
+            .map(|node| crate::writer::parse_route_cache(node, &self.bases, &base))
+            .unwrap_or_default();
         Ok(Writer {
             client: self.clone(),
             name: name.to_owned(),
             session_epoch: epoch,
             pinned: std::sync::Arc::new(std::sync::Mutex::new(base)),
             binary_appends: false,
+            route_cache: std::sync::Arc::new(std::sync::Mutex::new(cache)),
         })
     }
 

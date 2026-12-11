@@ -16,6 +16,92 @@ use crate::model::{decode_append_outcome, metadata_base64, AppendOutcome, STANDA
 /// A declared Writer bound to a session epoch. `append` carries a
 /// caller `request_id`: identical retries dedupe server-side, so the
 /// safe pattern after an ambiguous failure is the identical call.
+/// One cached Active Range route entry for range-affine owner-direct batching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterRouteHint {
+    pub end_exclusive: Option<[u8; 16]>,
+    pub owner_endpoint: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriterRouteCache {
+    pub route_epoch: u64,
+    pub routes: Vec<WriterRouteHint>,
+}
+
+fn parse_token_hex(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0_u8; 16];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let text = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn map_owner_base(owner: &str, bases: &[String], fallback: &str) -> String {
+    for (idx, base) in bases.iter().enumerate() {
+        let num = (idx + 1).to_string();
+        if owner.ends_with(&format!("node{num}")) || owner.ends_with(&format!("-{num}")) {
+            return base.clone();
+        }
+    }
+    fallback.to_owned()
+}
+
+pub(crate) fn parse_route_cache(
+    node: &serde_json::Value,
+    bases: &[String],
+    fallback: &str,
+) -> WriterRouteCache {
+    let route_epoch = node
+        .get("route_epoch")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let arr = node
+        .get("range_routes")
+        .or_else(|| node.get("routes"))
+        .and_then(serde_json::Value::as_array);
+    let mut routes = Vec::new();
+    if let Some(items) = arr {
+        for item in items {
+            let end_exclusive = item
+                .get("end_exclusive")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_token_hex);
+            let owner = item
+                .get("owner")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            routes.push(WriterRouteHint {
+                end_exclusive,
+                owner_endpoint: map_owner_base(owner, bases, fallback),
+            });
+        }
+    }
+    WriterRouteCache {
+        route_epoch,
+        routes,
+    }
+}
+
+fn select_route_index(routes: &[WriterRouteHint], key: &[u8]) -> usize {
+    if routes.len() <= 1 || key.is_empty() {
+        return 0;
+    }
+    let token = crate::key_token(key);
+    for (idx, route) in routes.iter().enumerate() {
+        match route.end_exclusive {
+            None => return idx,
+            Some(end) if token < end => return idx,
+            _ => {}
+        }
+    }
+    routes.len() - 1
+}
+
 #[derive(Clone)]
 pub struct Writer {
     pub(crate) client: Client,
@@ -26,6 +112,7 @@ pub struct Writer {
     /// Opt-in binary append transport (`FSA1` frames); JSON is the
     /// default wire contract.
     pub(crate) binary_appends: bool,
+    pub(crate) route_cache: std::sync::Arc<std::sync::Mutex<WriterRouteCache>>,
 }
 
 impl Writer {
@@ -194,12 +281,91 @@ impl Writer {
         }
     }
 
+    /// Cached Feed route-version token; advances on splits, merges, and owner moves.
+    pub fn route_epoch(&self) -> u64 {
+        self.route_cache.lock().expect("route cache").route_epoch
+    }
+
+    /// Number of Active Range routes currently cached for this Writer's Feed.
+    pub fn route_count(&self) -> usize {
+        self.route_cache.lock().expect("route cache").routes.len()
+    }
+
+    /// Refresh the cached Active Range route table from `POST /v1/writers/routes`.
+    pub async fn refresh_routes(&self) -> Result<u64, SdkError> {
+        let fallback = self.pinned_base();
+        let body = self
+            .client
+            .call(
+                "POST",
+                "/v1/writers/routes",
+                Some(&json!({ "writer": self.name })),
+            )
+            .await?;
+        let next = parse_route_cache(&body, self.client.bases(), &fallback);
+        let epoch = next.route_epoch;
+        *self.route_cache.lock().expect("route cache") = next;
+        Ok(epoch)
+    }
+
     async fn append_items_once(
         &self,
         items: &[AppendItem],
     ) -> Result<Vec<AppendOutcome>, SdkError> {
+        let (cached_epoch, routes) = {
+            let guard = self.route_cache.lock().expect("route cache");
+            (guard.route_epoch, guard.routes.clone())
+        };
+        if routes.len() > 1 && items.len() > 1 {
+            let mut buckets: Vec<Vec<(usize, AppendItem)>> =
+                (0..routes.len()).map(|_| Vec::new()).collect();
+            for (idx, item) in items.iter().enumerate() {
+                let r_idx = select_route_index(&routes, &item.key);
+                buckets[r_idx].push((idx, item.clone()));
+            }
+            let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+            if non_empty > 1 {
+                let mut results: Vec<Option<AppendOutcome>> = vec![None; items.len()];
+                for (r_idx, bucket) in buckets.into_iter().enumerate() {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    let sub_items: Vec<AppendItem> =
+                        bucket.iter().map(|(_, item)| item.clone()).collect();
+                    let sub_outcomes = self
+                        .send_sub_batch(
+                            Some(&routes[r_idx].owner_endpoint),
+                            &sub_items,
+                            cached_epoch,
+                        )
+                        .await?;
+                    for ((orig_idx, _), outcome) in bucket.into_iter().zip(sub_outcomes) {
+                        results[orig_idx] = Some(outcome);
+                    }
+                }
+                return Ok(results.into_iter().flatten().collect());
+            }
+        }
+        let target = if routes.is_empty() {
+            None
+        } else {
+            let r_idx = items
+                .first()
+                .map(|item| select_route_index(&routes, &item.key))
+                .unwrap_or(0);
+            Some(routes[r_idx].owner_endpoint.as_str())
+        };
+        self.send_sub_batch(target, items, cached_epoch).await
+    }
+
+    async fn send_sub_batch(
+        &self,
+        target: Option<&str>,
+        items: &[AppendItem],
+        cached_epoch: u64,
+    ) -> Result<Vec<AppendOutcome>, SdkError> {
         if self.binary_appends {
-            return self.append_batch_binary(items).await;
+            return self.append_batch_binary_on(target, items).await;
         }
         let records: Vec<serde_json::Value> = items
             .iter()
@@ -216,15 +382,45 @@ impl Writer {
                 })
             })
             .collect();
-        let body = self
-            .client
-            .session_call(
-                &self.pinned,
-                "POST",
-                "/v1/writers/append-batch",
-                Some(&json!({ "records": records })),
-            )
-            .await?;
+        let req_body = json!({ "records": records });
+        let body = match target {
+            Some(ep) => match self
+                .client
+                .call_on(ep, "POST", "/v1/writers/append-batch", Some(&req_body))
+                .await
+            {
+                Err(SdkError::Transport(_)) => {
+                    self.client
+                        .session_call(
+                            &self.pinned,
+                            "POST",
+                            "/v1/writers/append-batch",
+                            Some(&req_body),
+                        )
+                        .await?
+                }
+                other => other?,
+            },
+            None => {
+                self.client
+                    .session_call(
+                        &self.pinned,
+                        "POST",
+                        "/v1/writers/append-batch",
+                        Some(&req_body),
+                    )
+                    .await?
+            }
+        };
+        if let Some(resp_epoch) = body
+            .get("feedback")
+            .and_then(|f| f.get("route_epoch"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            if resp_epoch > 0 && cached_epoch > 0 && resp_epoch != cached_epoch {
+                let _ = self.refresh_routes().await;
+            }
+        }
         let outcomes = body
             .get("results")
             .and_then(serde_json::Value::as_array)
@@ -234,8 +430,55 @@ impl Writer {
         outcomes.iter().map(decode_append_outcome).collect()
     }
 
-    /// `FSA1` wire form of [`Writer::append_items`] — same
-    /// request/response contract, frames instead of JSON.
+    async fn append_batch_binary_on(
+        &self,
+        target: Option<&str>,
+        items: &[AppendItem],
+    ) -> Result<Vec<AppendOutcome>, SdkError> {
+        let frames: Vec<crate::frame::AppendFrame<'_>> = items
+            .iter()
+            .map(|item| crate::frame::AppendFrame {
+                writer: &self.name,
+                request_id: item.request_id,
+                session_epoch: self.session_epoch,
+                event_time_ns: Some(item.event_time_ns),
+                use_compression: self.client.use_compression,
+                key: &item.key,
+                payload: &item.payload,
+                metadata: &item.metadata,
+            })
+            .collect();
+        let encoded = crate::frame::encode_append_page(&frames);
+        match target {
+            Some(ep) => match self
+                .client
+                .call_binary_outcomes_on(ep, "/v1/writers/append-batch", &encoded)
+                .await
+            {
+                Err(SdkError::Transport(_)) => {
+                    self.client
+                        .session_call_binary_outcomes(
+                            &self.pinned,
+                            "/v1/writers/append-batch",
+                            &encoded,
+                        )
+                        .await
+                }
+                other => other,
+            },
+            None => {
+                self.client
+                    .session_call_binary_outcomes(
+                        &self.pinned,
+                        "/v1/writers/append-batch",
+                        &encoded,
+                    )
+                    .await
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     async fn append_batch_binary(
         &self,
         items: &[AppendItem],
