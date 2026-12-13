@@ -358,7 +358,7 @@ strict reads bounded-wait for the replica to apply its committed
 frontier rather than answering stale. The byte-level
 `domain.state_store(name)`/`state_store_raw(name)` facades remain for
 raw access (`put_row`/`delete_row`/`lookup`/`iterate`). See
-[docs/stores.md](docs/stores.md) for the full store guide.
+[docs/stores.md](docs/stores.md) for the full store guide. Every returned row also exposes optional record Metadata plus built-in lifecycle counters (`row.metadata`, `row.created_at_ns`, `row.updated_at_ns`, and `row.update_count`).
 
 ## Working with Pipes
 
@@ -452,14 +452,24 @@ Cursors are opaque: the SDK never parses, orders, or constructs them.
 as decimal strings on the wire; `Duration` covers window and delay
 declarations.
 
-## Live tests
+## Build
 
-Unit tests run against a scripted `Transport` — no Node needed.
-`WHITEWATER_ENDPOINTS`/`WHITEWATER_API_KEY` gate live checks; the
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+```
+
+## Unit-test doubles
+
+Unit tests run against a scripted `Transport` implementation — no live
+Riverbed needed.
+
+## Conformance
+
+`WHITEWATER_ENDPOINTS` and `WHITEWATER_API_KEY` gate live checks; the
 conformance suite (`sdk/spec/conformance` in the Whitewater repository)
-drives the same `Client::wire` escape hatch.
-
-## Layout
+drives `Client::wire` against a three-Node Riverbed.
 
 ```
 src/

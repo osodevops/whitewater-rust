@@ -37,15 +37,13 @@ on `SdkError::Transport` only. Session-bound calls (`Writer`,
 Node-local pacing/lease state makes rotation mid-session wrong — and
 re-pin only when the pinned Node fails transport-wise.
 
-### Error mapping
-
 Every non-2xx maps through `map_error` on the wire `code` field:
 `StaleEpoch`, `Sequence`, `LeaseBusy`/`LeaseStale`/`LeaseCapacity`,
 `Conflict`, `Refused`, `Unavailable`, `Ambiguous` (5xx without a
 code — the write may or may not have applied; **retry with the same
 `request_id`**, never a new one).
 
-### `model.rs` / `frame.rs`
+### `Wire`
 
 The only places wire bodies are built or decoded. Keys, payloads, and
 metadata values are base64 `Vec<u8>` on the JSON wire; `event_time_ns`/
@@ -61,6 +59,8 @@ and exposes `next_cursor` as soon as the page header completes.
 `client.wcl(script)` sends raw WCL to `POST /v1/admin/wcl`. The typed
 methods are thin builders over it — `client.create_resource_tolerating_exists`
 serializes `CREATE …` and tolerates an already-declared resource.
+
+### WCL by example
 
 Raw script — several statements commit as one request (one
 `request_id` dedupes the whole batch):
@@ -81,7 +81,7 @@ named keys, `define_{forward,enrich,window}_pipe(...)` declare Pipes
 with a `PipeOperation`, and `create_subscription(name, feed, start)`
 spells the WCL statement directly.
 
-### Typed Domains — the friendly door
+## Domains — strongly-typed navigation
 
 A Domain owns every Feed it prefixes (`shop` owns `shop.orders`), so
 `client.domain(name)` returns a strongly-typed facade that navigates
@@ -100,6 +100,8 @@ the namespace instead of concatenating dotted names:
   `writers()`, `subscriptions()`, `pipes()`, `indexes()`,
   `state_stores()`, `describe()`, `domain_id()`, `schema()`,
   `feed_schema(rel)`.
+
+### Fluent Readers and Writers
 
 `domain.create_reader("orders")` / `domain.create_writer("orders")`
 return fluent builders instead of executing WCL directly:
@@ -166,6 +168,16 @@ carried back) → `ack`.
   max_in_flight })` returns a `PumpedWriter` — per-Key order is
   preserved while independent Keys pipeline up to `max_in_flight`.
   `AutoTune` drives the same pump adaptively.
+- **Range-affine owner-direct batching**: `Writer` caches `range_routes`
+  and `route_epoch` from `OPEN WRITER SESSION`, partitions multi-range
+  batches by 16-byte BLAKE3 `key_token` directly to each range's Append
+  Owner, and refreshes routes via `POST /v1/writers/routes` whenever
+  `route_epoch` advances.
+- **Auto-tune & virtual clock**: `PredictiveAutoTuner`,
+  `PerformanceSlider`, and `VirtualClock` ("time machine") adapt batch
+  cap and linger from observed arrival rate, server
+  `queue_depth`/`commit_latency_us` feedback, and a 96-slot daily load
+  curve.
 - **Ad-hoc**: `feed.append` / `feed.load` — ephemeral writer identity;
   same request-id dedup rule.
 

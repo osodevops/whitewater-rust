@@ -19,6 +19,16 @@ let client = Client::new(
 )?;
 ```
 
+## Names live inside Domains
+
+Every name in this guide is a dotted name scoped to a **Domain**:
+`ops.orders.hourly` is `orders.hourly` inside Domain `ops`. The
+Domain handle composes names for you — `ops.resolve(relative)`
+produces the full wire name, while `ops.feed(...)`, `ops.pipe(...)`,
+and `ops.state_store(...)` bind typed handles directly. Pipe
+*endpoints* can also cross Domains deliberately via `Scoped::abs("other.name")`
+or a handle from another Domain.
+
 ## 1. Prerequisites: subscriptions and stores
 
 Every Pipe names a **Subscription** — the durable delivery lease it pulls
