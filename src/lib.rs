@@ -64,7 +64,7 @@ mod writer;
 
 pub use autotune::{AutoTune, Batching, PerformanceSlider, PredictiveAutoTuner, VirtualClock};
 pub use client::Client;
-pub use codec::Codec;
+pub use codec::{Codec, SimpleKey};
 pub use consumer::{ConsumerHandle, FeedConsumer, ReaderStart};
 pub use demand::{DemandReport, DemandRow, HotKey};
 pub use domain::{

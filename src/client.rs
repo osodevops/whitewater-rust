@@ -683,7 +683,7 @@ impl Client {
     }
 
     /// Codec-bound declared StateStore with explicit codecs.
-    pub(crate) fn store_with<K, V>(
+    pub(crate) fn store_with<K: crate::codec::SimpleKey, V>(
         &self,
         name: &str,
         key_codec: Codec<K>,

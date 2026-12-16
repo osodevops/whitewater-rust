@@ -39,8 +39,17 @@ let typed = accounts.store::<String, Employee>("employees")?;
 let raw   = accounts.state_store("employees")?;
 ```
 
-`typed.view(other_key_codec, other_value_codec)` rebinds the same store
-under different codecs — no wire call.
+**Simple primary keys only:** StateStore lookups (`lookup`, `put`,
+`delete`, `iterate`) match on exact wire bytes, so primary keys are
+constrained at compile time by the sealed `SimpleKey` trait (`String`,
+`Vec<u8>`, `i64`, `i32`, `u64`, `u32`, `bool`, or `Uuid`) with a built-in
+simple-key `Codec` (`Codec::utf8()`, `bytes()`, `i64()`, `i32()`,
+`u64()`, `u32()`, `bool()`, `uuid()`). Structs and JSON/custom codecs are
+refused as StateStore primary keys (structured object keys remain
+supported on **Feed** keys).
+
+`typed.view(simple_key_codec, other_value_codec)` (or `try_view`) rebinds
+the same store under different codecs — no wire call.
 
 ### Schema codecs — protobuf and Avro
 

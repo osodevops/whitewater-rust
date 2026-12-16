@@ -2091,3 +2091,104 @@ async fn pump_groups_same_key_ops_into_one_batch_in_order() {
     assert_eq!(calls.len(), 1, "20 same-Key ops must form one batch");
     assert_eq!(calls[0].1.len(), 20);
 }
+
+#[tokio::test]
+async fn state_store_rejects_non_simple_key_codecs_while_allowing_simple_keys_and_feed_objects() {
+    #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+    struct ObjectKey {
+        tenant: String,
+        id: u64,
+    }
+
+    let (client, _) = client(Vec::new());
+    let accounts = client.domain("accounts").unwrap();
+
+    // JSON / custom codecs rejected for StateStore primary keys
+    let err = accounts
+        .store_with("employees", Codec::<String>::json(), Codec::<Order>::json())
+        .err()
+        .expect("json key codec must be rejected on StateStore");
+    assert!(err.to_string().contains("simple-key Codec"), "{err}");
+    assert!(err.to_string().contains("Feed keys"), "{err}");
+
+    let custom_str: Codec<String> = Codec::custom(
+        "custom-str",
+        |v: &String| Ok(v.as_bytes().to_vec()),
+        |b| Ok(String::from_utf8_lossy(b).into_owned()),
+    );
+    assert!(accounts
+        .store_with("employees", custom_str, Codec::<Order>::json())
+        .is_err());
+
+    // Canonical simple key codecs work and round-trip
+    assert!(accounts
+        .store_with("employees", Codec::utf8(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::bytes(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::i64(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::i32(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::u64(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::u32(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::bool(), Codec::<Order>::json())
+        .is_ok());
+    assert!(accounts
+        .store_with("employees", Codec::uuid(), Codec::<Order>::json())
+        .is_ok());
+
+    assert_eq!(
+        Codec::i64()
+            .decode(&Codec::i64().encode(&-42).unwrap())
+            .unwrap(),
+        -42
+    );
+    assert_eq!(
+        Codec::i32()
+            .decode(&Codec::i32().encode(&7).unwrap())
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        Codec::u64()
+            .decode(&Codec::u64().encode(&99).unwrap())
+            .unwrap(),
+        99
+    );
+    assert_eq!(
+        Codec::u32()
+            .decode(&Codec::u32().encode(&12).unwrap())
+            .unwrap(),
+        12
+    );
+    assert!(Codec::bool()
+        .decode(&Codec::bool().encode(&true).unwrap())
+        .unwrap());
+    let uid = uuid::Uuid::new_v4();
+    assert_eq!(
+        Codec::uuid()
+            .decode(&Codec::uuid().encode(&uid).unwrap())
+            .unwrap(),
+        uid
+    );
+
+    let store = accounts.store("employees").unwrap();
+    assert!(store
+        .try_view(Codec::<String>::json(), Codec::<Order>::json())
+        .is_err());
+    assert!(store.try_view(Codec::i64(), Codec::<Order>::json()).is_ok());
+
+    // Feeds continue to allow structured object/struct keys
+    let _feed = accounts
+        .feed_with("events", Codec::<ObjectKey>::json(), Codec::<Order>::json())
+        .unwrap();
+}

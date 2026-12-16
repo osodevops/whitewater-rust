@@ -142,13 +142,13 @@ impl From<crate::store::StateStore> for Scoped {
     }
 }
 
-impl<K, V> From<&crate::typed_store::Store<K, V>> for Scoped {
+impl<K: crate::codec::SimpleKey, V> From<&crate::typed_store::Store<K, V>> for Scoped {
     fn from(store: &crate::typed_store::Store<K, V>) -> Self {
         Scoped::Abs(store.name().to_owned())
     }
 }
 
-impl<K, V> From<crate::typed_store::Store<K, V>> for Scoped {
+impl<K: crate::codec::SimpleKey, V> From<crate::typed_store::Store<K, V>> for Scoped {
     fn from(store: crate::typed_store::Store<K, V>) -> Self {
         Scoped::Abs(store.name().to_owned())
     }
@@ -540,12 +540,13 @@ impl Domain {
     }
 
     /// [`Domain::store`] with explicit key/value codecs.
-    pub fn store_with<K, V>(
+    pub fn store_with<K: crate::codec::SimpleKey, V>(
         &self,
         relative: &str,
         key_codec: Codec<K>,
         value_codec: Codec<V>,
     ) -> Result<crate::typed_store::Store<K, V>, SdkError> {
+        key_codec.require_simple_key()?;
         Ok(self
             .client
             .store_with(&self.resolve(relative)?, key_codec, value_codec))

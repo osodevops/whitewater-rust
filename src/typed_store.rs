@@ -4,7 +4,7 @@
 
 use uuid::Uuid;
 
-use crate::codec::Codec;
+use crate::codec::{Codec, SimpleKey};
 use crate::error::SdkError;
 use crate::store::{
     MutationOutcome, MutationScope, ReadFreshness, ReadOpts, StateStore, StoreKeySet, SyncOutcome,
@@ -51,13 +51,13 @@ pub struct IterateRows<K, V> {
 /// utf8-key/bytes-payload codecs; `Client::store_with` binds explicit
 /// codecs; `view` rebinds without a wire call.
 #[derive(Clone)]
-pub struct Store<K, V> {
+pub struct Store<K: SimpleKey, V> {
     pub(crate) inner: StateStore,
     pub(crate) key_codec: Codec<K>,
     pub(crate) value_codec: Codec<V>,
 }
 
-impl<K, V> Store<K, V> {
+impl<K: SimpleKey, V> Store<K, V> {
     /// The declared store name.
     pub fn name(&self) -> &str {
         &self.inner.name
@@ -69,12 +69,34 @@ impl<K, V> Store<K, V> {
     }
 
     /// Rebind codecs without a wire call — a view over the same store.
-    pub fn view<KK, VV>(&self, key_codec: Codec<KK>, value_codec: Codec<VV>) -> Store<KK, VV> {
+    pub fn view<KK: SimpleKey, VV>(
+        &self,
+        key_codec: Codec<KK>,
+        value_codec: Codec<VV>,
+    ) -> Store<KK, VV> {
+        assert!(
+            key_codec.is_simple_key(),
+            "StateStore primary keys require a simple-key Codec, not '{}'",
+            key_codec.name()
+        );
         Store {
             inner: self.inner.clone(),
             key_codec,
             value_codec,
         }
+    }
+
+    pub fn try_view<KK: SimpleKey, VV>(
+        &self,
+        key_codec: Codec<KK>,
+        value_codec: Codec<VV>,
+    ) -> Result<Store<KK, VV>, SdkError> {
+        key_codec.require_simple_key()?;
+        Ok(Store {
+            inner: self.inner.clone(),
+            key_codec,
+            value_codec,
+        })
     }
 
     /// Put one row: codecs serialize key and payload; the mutation id
@@ -299,7 +321,7 @@ impl<K, V> Store<K, V> {
     }
 }
 
-impl<K, V> MutationScope<'_, Store<K, V>> {
+impl<K: SimpleKey, V> MutationScope<'_, Store<K, V>> {
     /// Put one row under the scope's idempotency identity.
     pub async fn put(&self, key: &K, value: &V) -> Result<MutationOutcome, SdkError> {
         self.put_named(key, value, &[]).await
