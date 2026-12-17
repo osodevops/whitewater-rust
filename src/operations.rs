@@ -447,3 +447,150 @@ impl From<WindowOperation> for PipeOperation {
         Self::Window(window)
     }
 }
+
+/// Retention and tiering policy bound to a Domain or Feed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryPolicySpec {
+    pub tier_after_ns: Option<u64>,
+    pub expire_after_ns: Option<u64>,
+    pub max_retained_bytes: Option<u64>,
+}
+
+impl HistoryPolicySpec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn tier_after_ns(mut self, ns: u64) -> Self {
+        self.tier_after_ns = Some(ns);
+        self
+    }
+
+    pub fn expire_after_ns(mut self, ns: u64) -> Self {
+        self.expire_after_ns = Some(ns);
+        self
+    }
+
+    pub fn max_retained_bytes(mut self, bytes: u64) -> Self {
+        self.max_retained_bytes = Some(bytes);
+        self
+    }
+
+    pub fn to_wire(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(v) = self.tier_after_ns {
+            obj.insert("tier_after_ns".to_owned(), json!(v));
+        }
+        if let Some(v) = self.expire_after_ns {
+            obj.insert("expire_after_ns".to_owned(), json!(v));
+        }
+        if let Some(v) = self.max_retained_bytes {
+            obj.insert("max_retained_bytes".to_owned(), json!(v));
+        }
+        Value::Object(obj)
+    }
+}
+
+pub fn set_history_policy_on_domain(domain: &str, policy: &HistoryPolicySpec) -> Value {
+    json!({
+        "command": "set_history_policy",
+        "scope": { "kind": "domain", "name": domain },
+        "policy": policy.to_wire(),
+    })
+}
+
+pub fn set_history_policy_on_feed(feed: &str, policy: &HistoryPolicySpec) -> Value {
+    json!({
+        "command": "set_history_policy",
+        "scope": { "kind": "feed", "name": feed },
+        "policy": policy.to_wire(),
+    })
+}
+
+pub fn clear_history_policy_on_domain(domain: &str) -> Value {
+    json!({
+        "command": "clear_history_policy",
+        "scope": { "kind": "domain", "name": domain },
+    })
+}
+
+pub fn clear_history_policy_on_feed(feed: &str) -> Value {
+    json!({
+        "command": "clear_history_policy",
+        "scope": { "kind": "feed", "name": feed },
+    })
+}
+
+pub fn set_legal_hold(feed: &str, reason: Option<&str>) -> Value {
+    json!({
+        "command": "set_legal_hold",
+        "feed": feed,
+        "reason": reason,
+    })
+}
+
+pub fn drop_legal_hold(feed: &str) -> Value {
+    json!({
+        "command": "drop_legal_hold",
+        "feed": feed,
+    })
+}
+
+pub fn erase_feed(feed: &str) -> Value {
+    json!({
+        "command": "erase_feed",
+        "feed": feed,
+    })
+}
+
+pub fn show_history_policies() -> Value {
+    json!({ "command": "show", "kind": "history_policies" })
+}
+
+pub fn show_legal_holds() -> Value {
+    json!({ "command": "show", "kind": "legal_holds" })
+}
+
+#[cfg(test)]
+mod governance_command_tests {
+    use super::*;
+
+    #[test]
+    fn history_policy_legal_hold_and_erase_feed_wire_shapes() {
+        let pol = HistoryPolicySpec::new()
+            .tier_after_ns(1_800_000_000_000)
+            .expire_after_ns(604_800_000_000_000)
+            .max_retained_bytes(50_000_000_000);
+        let c1 = set_history_policy_on_domain("orders", &pol);
+        assert_eq!(c1["command"], "set_history_policy");
+        assert_eq!(c1["scope"]["kind"], "domain");
+        assert_eq!(c1["policy"]["expire_after_ns"], 604_800_000_000_000u64);
+
+        let c2 = set_history_policy_on_feed(
+            "orders.events",
+            &HistoryPolicySpec::new().expire_after_ns(86_400_000_000_000),
+        );
+        assert_eq!(c2["scope"]["kind"], "feed");
+        assert!(c2["policy"].get("tier_after_ns").is_none());
+
+        assert_eq!(
+            clear_history_policy_on_domain("orders")["command"],
+            "clear_history_policy"
+        );
+        assert_eq!(
+            clear_history_policy_on_feed("orders.events")["scope"]["kind"],
+            "feed"
+        );
+        assert_eq!(
+            set_legal_hold("orders.events", Some("litigation"))["reason"],
+            "litigation"
+        );
+        assert_eq!(
+            drop_legal_hold("orders.events")["command"],
+            "drop_legal_hold"
+        );
+        assert_eq!(erase_feed("orders.pii")["feed"], "orders.pii");
+        assert_eq!(show_history_policies()["kind"], "history_policies");
+        assert_eq!(show_legal_holds()["kind"], "legal_holds");
+    }
+}

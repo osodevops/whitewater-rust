@@ -102,3 +102,9 @@ pub use typed_store::{IterateRows, Lookup, Row, RowPage, Store};
 pub use writer::{AppendItem, PumpedWriter, Writer};
 
 pub use frame::key_token;
+
+pub use operations::{
+    clear_history_policy_on_domain, clear_history_policy_on_feed, drop_legal_hold, erase_feed,
+    set_history_policy_on_domain, set_history_policy_on_feed, set_legal_hold,
+    show_history_policies, show_legal_holds, HistoryPolicySpec,
+};
