@@ -7,6 +7,11 @@ use crate::client::Client;
 use crate::error::SdkError;
 use crate::model::{decode_record, FetchPage};
 
+/// Default records per page for consumers, subscriptions and Reader
+/// builders. Each page costs a durable progress commit, so small pages cap
+/// throughput; smaller pages only narrow replay after a crash.
+pub const DEFAULT_MAX_PAGE_SIZE: u64 = 1000;
+
 /// A declared Reader bound to a session epoch. Delivery is
 /// at-least-once; `ack` persists the page's `delivered_cursor` — never a
 /// record's own cursor, which may not cover other ranges.

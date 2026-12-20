@@ -32,7 +32,7 @@ use crate::error::SdkError;
 use crate::feed::{Feed, FeedReader, FeedWriter};
 
 /// Default max page size for [`ReaderBuilder::open`].
-const DEFAULT_READER_CAPACITY: u64 = 128;
+const DEFAULT_READER_CAPACITY: u64 = crate::reader::DEFAULT_MAX_PAGE_SIZE;
 
 /// One side of a Feed's schema metadata — format plus optional
 /// subject/definition text. Formats: `json`, `jsonschema`, `avro`,

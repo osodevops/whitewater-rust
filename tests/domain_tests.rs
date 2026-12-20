@@ -278,7 +278,7 @@ async fn an_existing_reader_resumes_its_acknowledged_frontier() {
         open_reader_reply(),
         (
             409,
-            json!({ "error": "reader 'shop.fulfillment' already exists" }),
+            json!({ "error": "resource already exists: Reader shop.fulfillment", "code": "resource.exists" }),
         ),
         (
             200,

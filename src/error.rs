@@ -30,6 +30,9 @@ pub enum SdkError {
     IndexBehind,
     /// Refused before commit (syntax, validation, authentication).
     Refused(String),
+    /// `resource.exists`: a create named a resource that is already
+    /// declared — create-if-missing helpers treat it as success.
+    AlreadyExists(String),
     /// Server reports a different protocol major.
     IncompatibleServer {
         expected: u64,
@@ -76,6 +79,7 @@ impl std::fmt::Display for SdkError {
                 write!(f, "index has not reached the requested freshness")
             }
             SdkError::Refused(detail) => write!(f, "refused: {detail}"),
+            SdkError::AlreadyExists(detail) => write!(f, "already exists: {detail}"),
             SdkError::IncompatibleServer { expected, reported } => write!(
                 f,
                 "server protocol major {reported:?} incompatible with {expected}"
@@ -100,6 +104,7 @@ pub(crate) fn map_error(status: u16, body: &Value) -> SdkError {
         .to_owned();
     let code = body.get("code").and_then(Value::as_str);
     match (status, code) {
+        (_, Some("resource.exists")) => SdkError::AlreadyExists(detail),
         (409, Some("stale_epoch")) => SdkError::StaleEpoch,
         (409, Some("sequence")) => SdkError::Sequence,
         (409, Some("lease.busy")) => SdkError::LeaseBusy,

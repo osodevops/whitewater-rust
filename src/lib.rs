@@ -82,7 +82,7 @@ pub use operations::{
     WINDOW_MAX_BYTE_LIMIT, WINDOW_MAX_KEY_LIMIT,
 };
 pub use pipe::{Pipe, PipeInfo};
-pub use reader::{AutoReader, Reader};
+pub use reader::{AutoReader, Reader, DEFAULT_MAX_PAGE_SIZE};
 pub use schema_registry::{
     compose_registry_key, is_reserved_schema_store_name, SchemaCompatibility,
     SchemaCompatibilityResult, SchemaEntry, SchemaTarget, SchemaType, SchemaVersion,

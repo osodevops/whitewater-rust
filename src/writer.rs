@@ -41,20 +41,41 @@ fn parse_token_hex(hex: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn map_owner_base(owner: &str, bases: &[String], fallback: &str) -> String {
-    for (idx, base) in bases.iter().enumerate() {
-        let num = (idx + 1).to_string();
-        if owner.ends_with(&format!("node{num}")) || owner.ends_with(&format!("-{num}")) {
-            return base.clone();
+/// Build the route table, mapping each range `owner` to the configured
+/// base that reports that `storage_node_id` on `/health`; owners no
+/// configured base reports go to `fallback` (that Node forwards).
+pub(crate) async fn resolve_route_cache(
+    client: &Client,
+    node: &serde_json::Value,
+    fallback: &str,
+) -> WriterRouteCache {
+    let mut owners = std::collections::HashMap::new();
+    for item in node
+        .get("range_routes")
+        .or_else(|| node.get("routes"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(owner) = item.get("owner").and_then(serde_json::Value::as_str) {
+            if !owners.contains_key(owner) {
+                let base = client.endpoint_for_node(owner).await;
+                owners.insert(owner.to_owned(), base);
+            }
         }
     }
-    fallback.to_owned()
+    parse_route_cache(node, |owner| {
+        owners
+            .get(owner)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| fallback.to_owned())
+    })
 }
 
 pub(crate) fn parse_route_cache(
     node: &serde_json::Value,
-    bases: &[String],
-    fallback: &str,
+    owner_base: impl Fn(&str) -> String,
 ) -> WriterRouteCache {
     let route_epoch = node
         .get("route_epoch")
@@ -77,7 +98,7 @@ pub(crate) fn parse_route_cache(
                 .unwrap_or("");
             routes.push(WriterRouteHint {
                 end_exclusive,
-                owner_endpoint: map_owner_base(owner, bases, fallback),
+                owner_endpoint: owner_base(owner),
             });
         }
     }
@@ -109,8 +130,8 @@ pub struct Writer {
     pub(crate) session_epoch: u64,
     /// Sticky endpoint: session state is Node-local.
     pub(crate) pinned: std::sync::Arc<std::sync::Mutex<String>>,
-    /// Opt-in binary append transport (`FSA1` frames); JSON is the
-    /// default wire contract.
+    /// Binary append transport (`FSA1` frames) — the default on
+    /// transports that support it; `json_appends()` opts out.
     pub(crate) binary_appends: bool,
     pub(crate) route_cache: std::sync::Arc<std::sync::Mutex<WriterRouteCache>>,
 }
@@ -233,6 +254,13 @@ impl Writer {
         writer
     }
 
+    /// Send appends as JSON + base64 instead of binary frames.
+    pub fn json_appends(&self) -> Self {
+        let mut writer = self.clone();
+        writer.binary_appends = false;
+        writer
+    }
+
     /// Bind this Writer's target Feed in the client's Schema Registry
     /// state so `append`, `append_batch`, and `PumpedWriter` validate
     /// records against the Feed's active schema.
@@ -302,7 +330,7 @@ impl Writer {
                 Some(&json!({ "writer": self.name })),
             )
             .await?;
-        let next = parse_route_cache(&body, self.client.bases(), &fallback);
+        let next = resolve_route_cache(&self.client, &body, &fallback).await;
         let epoch = next.route_epoch;
         *self.route_cache.lock().expect("route cache") = next;
         Ok(epoch)
@@ -365,7 +393,11 @@ impl Writer {
         cached_epoch: u64,
     ) -> Result<Vec<AppendOutcome>, SdkError> {
         if self.binary_appends {
-            return self.append_batch_binary_on(target, items).await;
+            let (outcomes, reply_epoch) = self.append_batch_binary_on(target, items).await?;
+            if reply_epoch > 0 && cached_epoch > 0 && reply_epoch != cached_epoch {
+                let _ = self.refresh_routes().await;
+            }
+            return Ok(outcomes);
         }
         let records: Vec<serde_json::Value> = items
             .iter()
@@ -434,7 +466,7 @@ impl Writer {
         &self,
         target: Option<&str>,
         items: &[AppendItem],
-    ) -> Result<Vec<AppendOutcome>, SdkError> {
+    ) -> Result<(Vec<AppendOutcome>, u64), SdkError> {
         let frames: Vec<crate::frame::AppendFrame<'_>> = items
             .iter()
             .map(|item| crate::frame::AppendFrame {
@@ -452,12 +484,12 @@ impl Writer {
         match target {
             Some(ep) => match self
                 .client
-                .call_binary_outcomes_on(ep, "/v1/writers/append-batch", &encoded)
+                .call_binary_append_on(ep, "/v1/writers/append-batch", &encoded)
                 .await
             {
                 Err(SdkError::Transport(_)) => {
                     self.client
-                        .session_call_binary_outcomes(
+                        .session_call_binary_append(
                             &self.pinned,
                             "/v1/writers/append-batch",
                             &encoded,
@@ -468,11 +500,7 @@ impl Writer {
             },
             None => {
                 self.client
-                    .session_call_binary_outcomes(
-                        &self.pinned,
-                        "/v1/writers/append-batch",
-                        &encoded,
-                    )
+                    .session_call_binary_append(&self.pinned, "/v1/writers/append-batch", &encoded)
                     .await
             }
         }
@@ -825,6 +853,7 @@ fn clone_error(error: &SdkError) -> SdkError {
         SdkError::Unavailable(detail) => SdkError::Unavailable(detail.clone()),
         SdkError::PayloadTooLarge(detail) => SdkError::PayloadTooLarge(detail.clone()),
         SdkError::Refused(detail) => SdkError::Refused(detail.clone()),
+        SdkError::AlreadyExists(detail) => SdkError::AlreadyExists(detail.clone()),
         SdkError::Transport(detail) => SdkError::Transport(detail.clone()),
         SdkError::Protocol(detail) => SdkError::Protocol(detail.clone()),
         SdkError::Codec(detail) => SdkError::Codec(detail.clone()),

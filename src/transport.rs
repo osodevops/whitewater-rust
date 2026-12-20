@@ -137,6 +137,27 @@ pub trait Transport: Send + Sync {
         ))
     }
 
+    /// Whether this transport speaks the binary append wire. Writers send
+    /// binary frames by default only on transports that do — custom and
+    /// scripted transports keep the JSON contract unchanged.
+    fn supports_binary_appends(&self) -> bool {
+        false
+    }
+
+    /// Binary append-batch: per-record outcomes plus the Feed route epoch
+    /// the Node reported (`x-whitewater-route-epoch`; 0 when absent).
+    async fn request_binary_append(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+        api_key: &str,
+    ) -> Result<(Vec<crate::model::AppendOutcome>, u64), SdkError> {
+        self.request_binary_outcomes(base, path, body, api_key)
+            .await
+            .map(|outcomes| (outcomes, 0))
+    }
+
     async fn request_binary_outcomes(
         &self,
         base: &str,
@@ -242,6 +263,10 @@ impl Transport for HttpTransport {
         Ok(TransportReply { status, body })
     }
 
+    fn supports_binary_appends(&self) -> bool {
+        true
+    }
+
     async fn request_binary_outcomes(
         &self,
         base: &str,
@@ -249,6 +274,18 @@ impl Transport for HttpTransport {
         body: &[u8],
         api_key: &str,
     ) -> Result<Vec<crate::model::AppendOutcome>, SdkError> {
+        self.request_binary_append(base, path, body, api_key)
+            .await
+            .map(|(outcomes, _)| outcomes)
+    }
+
+    async fn request_binary_append(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+        api_key: &str,
+    ) -> Result<(Vec<crate::model::AppendOutcome>, u64), SdkError> {
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         let response = self
             .client
@@ -270,13 +307,19 @@ impl Transport for HttpTransport {
                 }
             })?;
         let status = response.status().as_u16();
+        let route_epoch = response
+            .headers()
+            .get("x-whitewater-route-epoch")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         let bytes = response
             .bytes()
             .await
             .map_err(|error| SdkError::Transport(error.to_string()))?;
         if (200..300).contains(&status) {
             if bytes.len() >= 4 && &bytes[..4] == b"FSB1" {
-                return crate::frame::decode_fsb1_response(&bytes);
+                return crate::frame::decode_fsb1_response(&bytes).map(|o| (o, route_epoch));
             }
             let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             let outcomes = json_val
@@ -286,7 +329,8 @@ impl Transport for HttpTransport {
             outcomes
                 .iter()
                 .map(crate::model::decode_append_outcome)
-                .collect()
+                .collect::<Result<Vec<_>, _>>()
+                .map(|o| (o, route_epoch))
         } else {
             let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             Err(crate::error::map_error(status, &json_val))

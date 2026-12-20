@@ -40,7 +40,17 @@ pub struct Client {
     pub(crate) use_compression: bool,
     cursor: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) schema_state: Arc<crate::schema_registry::SchemaRegistryState>,
+    /// `storage_node_id` -> the configured base that reported it on `/health`.
+    node_identities: Arc<std::sync::Mutex<NodeIdentities>>,
 }
+
+#[derive(Default)]
+struct NodeIdentities {
+    by_node: std::collections::HashMap<String, String>,
+    probed_at: Option<std::time::Instant>,
+}
+
+const IDENTITY_REPROBE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Client {
     /// Bind a transport and Node pool. Custom `Transport`
@@ -63,6 +73,7 @@ impl Client {
             use_compression: false,
             cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             schema_state: crate::schema_registry::SchemaRegistryState::new(),
+            node_identities: Arc::default(),
         })
     }
 
@@ -89,6 +100,7 @@ impl Client {
             use_compression: self.use_compression,
             cursor: self.cursor.clone(),
             schema_state: self.schema_state.clone(),
+            node_identities: self.node_identities.clone(),
         }
     }
 
@@ -458,9 +470,11 @@ impl Client {
         script: &str,
     ) -> Result<(), SdkError> {
         match self.wcl(script).await {
-            Ok(_) => Ok(()),
+            Ok(_) | Err(SdkError::AlreadyExists(_)) => Ok(()),
+            // Servers before the `resource.exists` code sent only the
+            // message: accept the server's exact refusal prefix, nothing looser.
             Err(SdkError::Refused(detail)) | Err(SdkError::Conflict(detail))
-                if detail.contains("already exists") =>
+                if detail.contains("resource already exists: ") =>
             {
                 Ok(())
             }
@@ -469,8 +483,78 @@ impl Client {
     }
 
     /// Bind a declared Writer for appends: `OPEN WRITER SESSION` pins the
-    pub(crate) fn bases(&self) -> &[String] {
-        &self.bases
+    /// The configured base whose `GET /health` reports `storage_node_id` —
+    /// how a range `owner` maps to an address this client can reach.
+    /// `None` when no configured base reports it (send anywhere; the Node
+    /// forwards). Probes lazily, at most once per 30s.
+    pub async fn endpoint_for_node(&self, storage_node_id: &str) -> Option<String> {
+        if storage_node_id.is_empty() {
+            return None;
+        }
+        {
+            let known = self.node_identities.lock().expect("node identities");
+            if let Some(base) = known.by_node.get(storage_node_id) {
+                return Some(base.clone());
+            }
+            if known
+                .probed_at
+                .is_some_and(|at| at.elapsed() < IDENTITY_REPROBE)
+            {
+                return None;
+            }
+        }
+        let mut found = Vec::new();
+        for base in &self.bases {
+            if let Ok(reply) = self
+                .transport
+                .request(base, "GET", "/health", None, &self.api_key)
+                .await
+            {
+                if let Some(id) = reply
+                    .body
+                    .get("storage_node_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    found.push((id.to_owned(), base.clone()));
+                }
+            }
+        }
+        let mut known = self.node_identities.lock().expect("node identities");
+        known.by_node.extend(found);
+        known.probed_at = Some(std::time::Instant::now());
+        known.by_node.get(storage_node_id).cloned()
+    }
+
+    pub(crate) async fn call_binary_append_on(
+        &self,
+        base: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(Vec<crate::model::AppendOutcome>, u64), SdkError> {
+        self.transport
+            .request_binary_append(base, path, body, &self.api_key)
+            .await
+    }
+
+    pub(crate) async fn session_call_binary_append(
+        &self,
+        pinned: &std::sync::Arc<std::sync::Mutex<String>>,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(Vec<crate::model::AppendOutcome>, u64), SdkError> {
+        let base = pinned.lock().expect("pinned base").clone();
+        match self.call_binary_append_on(&base, path, body).await {
+            Err(SdkError::Transport(_)) => {
+                let fallback = self.base().to_owned();
+                let result = self.call_binary_append_on(&fallback, path, body).await;
+                if result.is_ok() {
+                    *pinned.lock().expect("pinned base") = fallback;
+                }
+                result
+            }
+            other => other,
+        }
     }
 
     pub fn bind_writer_at_epoch(&self, name: &str, session_epoch: u64) -> Writer {
@@ -479,7 +563,7 @@ impl Client {
             name: name.to_owned(),
             session_epoch,
             pinned: std::sync::Arc::new(std::sync::Mutex::new(self.base().to_owned())),
-            binary_appends: false,
+            binary_appends: self.transport.supports_binary_appends(),
             route_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::writer::WriterRouteCache::default(),
             )),
@@ -498,15 +582,16 @@ impl Client {
             .ok_or_else(|| {
                 SdkError::Protocol("OPEN WRITER SESSION returned no epoch".to_owned())
             })?;
-        let cache = data
-            .map(|node| crate::writer::parse_route_cache(node, &self.bases, &base))
-            .unwrap_or_default();
+        let cache = match data {
+            Some(node) => crate::writer::resolve_route_cache(self, node, &base).await,
+            None => Default::default(),
+        };
         Ok(Writer {
             client: self.clone(),
             name: name.to_owned(),
             session_epoch: epoch,
             pinned: std::sync::Arc::new(std::sync::Mutex::new(base)),
-            binary_appends: false,
+            binary_appends: self.transport.supports_binary_appends(),
             route_cache: std::sync::Arc::new(std::sync::Mutex::new(cache)),
         })
     }

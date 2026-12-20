@@ -369,7 +369,7 @@ impl<K, V> FeedReader<K, V> {
         F: FnMut(FeedMessage<K, V>) -> Fut,
         Fut: std::future::Future<Output = Result<bool, SdkError>>,
     {
-        let mut capacity = 128_u64;
+        let mut capacity = crate::reader::DEFAULT_MAX_PAGE_SIZE;
         loop {
             let page = self.fetch(capacity).await?;
             if let Some(recommended) = page.recommended_capacity {

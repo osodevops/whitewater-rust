@@ -174,8 +174,8 @@ where
             feed,
             reader: reader.to_owned(),
             start: ReaderStart::Beginning,
-            capacity: 128,
-            limit: 128,
+            capacity: crate::reader::DEFAULT_MAX_PAGE_SIZE,
+            limit: crate::reader::DEFAULT_MAX_PAGE_SIZE,
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
             on_error: None,
@@ -194,7 +194,7 @@ where
         self
     }
 
-    /// Max records delivered per page (default 128).
+    /// Max records delivered per page (default [`crate::reader::DEFAULT_MAX_PAGE_SIZE`]).
     pub fn max_page_size(mut self, max_page_size: u64) -> Self {
         self.capacity = max_page_size.max(1);
         self.limit = self.capacity;
