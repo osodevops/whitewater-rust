@@ -221,10 +221,48 @@ impl HttpTransport {
 
     /// Override the per-exchange timeout (bounded waits plus margin).
     pub fn with_timeout(timeout: Duration) -> Result<Self, SdkError> {
-        let client = reqwest::Client::builder()
+        Self::build_client(timeout, None)
+    }
+
+    /// Trust one or more additional PEM-encoded CA certificates (e.g. a
+    /// private or self-signed staging/enterprise CA) alongside system roots.
+    pub fn with_tls_ca_pem(timeout: Duration, ca_pem: &[u8]) -> Result<Self, SdkError> {
+        Self::build_client(timeout, Some(ca_pem))
+    }
+
+    /// Load additional PEM-encoded CA certificate(s) from disk.
+    pub fn with_tls_ca_cert_path(
+        timeout: Duration,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, SdkError> {
+        let pem = std::fs::read(path.as_ref()).map_err(|error| {
+            SdkError::Refused(format!(
+                "failed to read TLS CA certificate {}: {error}",
+                path.as_ref().display()
+            ))
+        })?;
+        Self::with_tls_ca_pem(timeout, &pem)
+    }
+
+    fn build_client(timeout: Duration, ca_pem: Option<&[u8]>) -> Result<Self, SdkError> {
+        let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(64)
+            .pool_max_idle_per_host(64);
+        if let Some(pem) = ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|error| {
+                SdkError::Refused(format!("invalid TLS CA PEM bundle: {error}"))
+            })?;
+            if certs.is_empty() {
+                return Err(SdkError::Refused(
+                    "TLS CA PEM bundle contains no certificates".to_owned(),
+                ));
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
             .build()
             .map_err(|error| SdkError::Transport(error.to_string()))?;
         Ok(Self { client })
@@ -603,4 +641,28 @@ async fn frame_page_from_response(
         body: Vec::new(),
         headers,
     })
+}
+
+#[cfg(test)]
+mod tls_ca_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_and_empty_ca_pem_and_missing_path() {
+        assert!(matches!(
+            HttpTransport::with_tls_ca_pem(Duration::from_secs(5), b""),
+            Err(SdkError::Refused(_))
+        ));
+        assert!(matches!(
+            HttpTransport::with_tls_ca_pem(Duration::from_secs(5), b"not-a-pem"),
+            Err(SdkError::Refused(_))
+        ));
+        assert!(matches!(
+            HttpTransport::with_tls_ca_cert_path(
+                Duration::from_secs(5),
+                "/nonexistent/whitewater-ca.pem"
+            ),
+            Err(SdkError::Refused(_))
+        ));
+    }
 }

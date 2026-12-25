@@ -82,6 +82,27 @@ impl Client {
         Self::new(Arc::new(HttpTransport::new()?), bases, api_key)
     }
 
+    /// Production HTTP(S) client trusting additional PEM-encoded CA certificate(s).
+    pub fn http_with_tls_ca_pem(
+        bases: Vec<String>,
+        api_key: impl Into<String>,
+        ca_pem: &[u8],
+    ) -> Result<Self, SdkError> {
+        let transport = HttpTransport::with_tls_ca_pem(std::time::Duration::from_secs(30), ca_pem)?;
+        Self::new(Arc::new(transport), bases, api_key)
+    }
+
+    /// Production HTTP(S) client loading additional PEM-encoded CA certificate(s) from disk.
+    pub fn http_with_tls_ca_cert_path(
+        bases: Vec<String>,
+        api_key: impl Into<String>,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, SdkError> {
+        let transport =
+            HttpTransport::with_tls_ca_cert_path(std::time::Duration::from_secs(30), path)?;
+        Self::new(Arc::new(transport), bases, api_key)
+    }
+
     /// The spec's per-append compression preference (stored/replicated
     /// record frames only; wire bodies are unchanged).
     pub fn use_compression(mut self, enabled: bool) -> Self {
