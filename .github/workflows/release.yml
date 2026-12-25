@@ -1,0 +1,48 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Stamp crate version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          sed -i "/^\[package\]/,/^\[/ s/^version = .*/version = \"${VERSION}\"/" Cargo.toml
+          pkg_ver="$(awk '/^\[package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          test "${pkg_ver}" = "${VERSION}"
+          diff_lines="$(git diff --numstat -- Cargo.toml | awk '{print $1 + $2}')"
+          diff_lines="${diff_lines:-0}"
+          echo "changed lines in Cargo.toml: ${diff_lines}"
+          test "${diff_lines}" = "0" -o "${diff_lines}" = "2"
+      - name: Verify crate before packaging
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+          cargo test --doc
+          cargo package --allow-dirty
+      - name: Collect release artifacts
+        run: |
+          mkdir -p dist
+          cp target/package/whitewater-*.crate dist/
+          cd dist
+          sha256sum whitewater-*.crate > checksums.txt
+          ls -l
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" dist/* --generate-notes --title "whitewater-rust ${{ env.VERSION }}"
